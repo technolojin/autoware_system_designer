@@ -90,7 +90,9 @@ that waits for a trigger no clock reaches, a process whose trigger type is not d
 over the list choose the kinds listed (chains that leave their node, chains that stay in it, fragments,
 only pieces with a finding) and the filter keeps the rows whose name holds every word. A row draws its
 piece (`?chain=`, the path and event of its first clock), and the row over the list returns to the
-overview. With no piece chosen the view shows the overview: a vertex per top-level entity of the
+overview. With a measurement of the mode a chain also shows the rate its clocks ran at and counts as a
+finding once one did not run or ran more than a fifth away from the rate it declares; a new record of
+the mode updates the list in place. With no piece chosen the view shows the overview: a vertex per top-level entity of the
 structure and a link per pair of them, as wide as the trigger relations it stands for are many; a
 system of at most 300 linked events opens on all its events instead. A selection on the overview
 traces its causes and effects and narrows the list to the pieces running through it. A chosen piece is

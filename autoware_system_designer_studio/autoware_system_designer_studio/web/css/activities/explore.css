@@ -674,6 +674,10 @@
   background: var(--state-warning);
 }
 
+.chain-dot-strayed {
+  background: var(--state-failed);
+}
+
 .chain-dot-unclocked {
   border: 1.5px solid var(--text-muted);
 }

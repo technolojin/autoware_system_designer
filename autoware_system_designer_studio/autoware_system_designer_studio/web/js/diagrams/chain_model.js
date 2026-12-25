@@ -5,7 +5,9 @@
 // no clock reaches. Every linked event is in at least one chain or in exactly
 // one fragment. Each piece carries its findings, what its design leaves
 // unsound, and its context: the events next to it that belong to another
-// piece, which a drawing of the piece shows as its surroundings.
+// piece, which a drawing of the piece shows as its surroundings. A measurement
+// of the system adds the run of a chain: the rate its clocks ran at against
+// the rate they declare.
 // Free of the DOM, so the same module runs under node for the unit tests.
 
 (function () {
@@ -16,6 +18,10 @@
     unpaced: "an and gate that waits for a trigger no clock reaches",
     untyped: "a process whose trigger type is not declared",
   };
+
+  // Share of its declared rate a clock may run off by before its chain is
+  // reported off, as the sequence diagram warns of a rate.
+  const RATE_TOLERANCE = 0.2;
 
   // The longest namespace every path lies in, "/" when they share none.
   function commonPath(paths) {
@@ -326,6 +332,33 @@
           chain.sourceIds.some((id) => this._eventKey(id) === key),
         ) || null
       );
+    }
+
+    // What `measured` saw of a chain's clocks: the rates they ran at, lowest
+    // first, and whether they kept the rates they declare: "silent" once a
+    // clock did not run, "off" once one ran more than a fifth away from its
+    // rate, else "kept". Null for a fragment and where the measurement holds
+    // none of the clocks.
+    run(piece, measured) {
+      if (!measured?.rateOf || piece.kind !== "chain") return null;
+      const rates = [];
+      const states = new Set();
+      piece.sourceIds.forEach((id) => {
+        const event = this.graph.events.get(id);
+        const hit = measured.rateOf(this.graph, event);
+        if (!hit) return;
+        rates.push(hit.rate_hz);
+        const declared = event.frequency;
+        if (!(declared > 0)) return;
+        if (hit.rate_hz === 0) states.add("silent");
+        else if (Math.abs(hit.rate_hz - declared) > declared * RATE_TOLERANCE)
+          states.add("off");
+      });
+      if (!rates.length) return null;
+      return {
+        rates: rates.sort((a, b) => a - b),
+        state: ["silent", "off"].find((state) => states.has(state)) || "kept",
+      };
     }
 
     summary() {

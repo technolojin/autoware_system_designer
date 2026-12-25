@@ -234,3 +234,32 @@ test("peer clocks share one chain, which answers to the key of each", () => {
   assert.equal(model.resolve(""), null);
   assert.deepEqual(chain.findings, []);
 });
+
+test("a measurement tells whether the clocks of a chain kept their rates", () => {
+  const model = new ChainModel(system());
+  // What the run saw of each clock, by event id; a clock left out was not seen.
+  const measured = (rates) => ({
+    rateOf: (graph, event) =>
+      event.id in rates ? { rate_hz: rates[event.id], via: "timer" } : null,
+  });
+  const run = (key, rates) => model.run(model.get(key), measured(rates));
+
+  assert.deepEqual(run("/sense/lidar:scan", { "lidar.scan": 9.5 }), {
+    rates: [9.5],
+    state: "kept",
+  });
+  assert.deepEqual(run("/sense/lidar:scan", { "lidar.scan": 7.9 }), {
+    rates: [7.9],
+    state: "off",
+  });
+  assert.deepEqual(run("/sense/lidar:scan", { "lidar.scan": 0 }), {
+    rates: [0],
+    state: "silent",
+  });
+  assert.equal(run("/sense/lidar:scan", {}), null);
+  assert.equal(model.run(model.get("/sense/lidar:scan"), null), null);
+  assert.equal(
+    model.run(model.fragments[0], measured({ "loader.load": 1 })),
+    null,
+  );
+});

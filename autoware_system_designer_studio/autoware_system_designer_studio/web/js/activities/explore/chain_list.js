@@ -6,7 +6,9 @@
 // row above the list returns to the overview. The switches over the list
 // choose the kinds listed: chains that leave their node, chains that stay in
 // it, fragments; the filter keeps the rows whose name holds every word, and
-// "findings" those with one. A selection on the overview narrows the list to
+// "findings" those with one. With a measurement of the mode a chain also
+// shows the rate its clocks ran at, and counts as a finding once they did not
+// keep the rate they declare. A selection on the overview narrows the list to
 // the pieces running through it.
 (function () {
   const SD = window.SD;
@@ -48,9 +50,12 @@
     return `${count} ${noun}${count === 1 ? "" : "s"}`;
   }
 
-  // What a row shows of a piece.
-  function rowOf(piece) {
+  // What a row shows of a piece; `run` is what a measurement saw of its
+  // clocks, null without one.
+  function rowOf(piece, run = null) {
     const kind = kindOf(piece);
+    const ran = run ? rateSpan([...new Set(run.rates)]) : "";
+    const strayed = run && run.state !== "kept";
     // The fragment's first finding says that it is one; the row already does.
     const findings =
       piece.kind === "fragment"
@@ -66,14 +71,23 @@
       nodes: piece.ownerIds.size,
       events: piece.eventIds.size,
       findings,
+      measured: ran,
       status:
-        kind === "fragment" ? "unclocked" : findings ? "finding" : "sound",
+        kind === "fragment"
+          ? "unclocked"
+          : strayed
+            ? "strayed"
+            : findings
+              ? "finding"
+              : "sound",
       summary: [
         kind === "fragment"
           ? plural(piece.eventIds.size, "event")
           : plural(piece.ownerIds.size, "node"),
         kind === "fragment" ? "no clock reaches it" : "",
         findings ? plural(findings, "finding") : "",
+        run?.state === "silent" ? "a clock did not run" : "",
+        run?.state === "off" ? `ran at ${ran}` : "",
       ]
         .filter(Boolean)
         .join(" · "),
@@ -82,15 +96,16 @@
 
   // The rows to list, grouped by component in path order: `kinds` the set of
   // kinds listed, `text` the words a row's name must hold, `findings` whether
-  // only rows with a finding stay, `owners` the nodes a piece must run through.
+  // only rows with a finding stay, `owners` the nodes a piece must run
+  // through, `runOf(piece)` what a measurement saw of a piece.
   function groupsOf(
     model,
-    { kinds, text = "", findings = false, owners = null } = {},
+    { kinds, text = "", findings = false, owners = null, runOf = null } = {},
   ) {
     const words = text.toLowerCase().split(/\s+/).filter(Boolean);
     const groups = new Map();
     [...model.chains, ...model.fragments].forEach((piece) => {
-      const row = rowOf(piece);
+      const row = rowOf(piece, runOf?.(piece) || null);
       if (kinds && !kinds.has(row.kind)) return;
       if (findings && row.status === "sound") return;
       if (owners && ![...piece.ownerIds].some((id) => owners.has(id))) return;
@@ -106,6 +121,7 @@
 
   function chainList(config, store) {
     let model = null;
+    let runOf = null; // piece → its run in the mode's measurement
     let through = null; // { owners: Set, label } of the overview's selection
     const kinds = new Set(
       KINDS.filter(([, , listed]) => listed).map(([kind]) => kind),
@@ -167,7 +183,9 @@
     function rowButton(row) {
       const button = element("button", `chain-row chain-row-${row.status}`);
       button.type = "button";
-      button.title = row.detail;
+      button.title = row.measured
+        ? `${row.detail}\nmeasured ${row.measured}`
+        : row.detail;
       button.dataset.key = row.key;
       const name = element("span", "chain-name", row.title);
       name.appendChild(element("small", "chain-summary", row.summary));
@@ -228,6 +246,7 @@
         text: filter.value,
         findings: findingsOnly,
         owners: through?.owners || null,
+        runOf,
       });
       if (!groups.length) {
         list.appendChild(
@@ -255,9 +274,14 @@
     pane.classList.add("chain-pane");
     return {
       pane,
-      // The chains of the mode drawn, null while none is loaded.
-      setModel(next) {
+      // The chains of the mode drawn, null while none is loaded, and what
+      // the mode's measurement saw of each.
+      setModel(next, nextRunOf = null) {
+        // A new measurement of the chains listed keeps the list where it is.
+        const same = next === model;
         model = next;
+        runOf = nextRunOf;
+        if (same) return render();
         through = null;
         render();
         reveal();

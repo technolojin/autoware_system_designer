@@ -12,6 +12,8 @@
 // keeps: what is drawn, the switch between the readings and the findings of
 // the piece, each leading to the event it is about. A selection on the
 // overview is reported as the nodes it covers, which narrows the chain list.
+// The mode's measurement, where it has one, tells the list and the head the
+// rate the clocks of each chain ran at.
 
 (function () {
   const SD = window.SD;
@@ -35,6 +37,7 @@
       super(container, options);
       this.graph = new EventGraph();
       this.model = null;
+      this.measured = null; // the mode's measurement, see latency_source.js
       this.chainKey = options.chain || "";
       this.reading = READINGS[options.reading] ? options.reading : "logic";
       this.child = null;
@@ -69,7 +72,8 @@
       try {
         this.graph.build(await this.loadModeData(this.options.mode));
         this.model = new ChainModel(this.graph);
-        this.options.onChains?.(this.model);
+        this.measured = await this.loadMeasurement();
+        this.reportChains();
         await Promise.all(
           Object.values(READINGS).map(({ type }) =>
             DiagramBase.loadScript(`${BASE}${type}.js`),
@@ -80,6 +84,34 @@
         console.error("Error loading chains view:", error);
         this.showError(`Error loading chains view: ${error.message}`);
       }
+    }
+
+    // The mode's measurement, null where the mode has none or it does not
+    // load: the chains are then listed from the design alone.
+    async loadMeasurement(fresh = false) {
+      const modes = this.options.latencyModes;
+      if (
+        !window.LatencySource ||
+        (modes && !modes.includes(this.options.mode))
+      )
+        return null;
+      try {
+        return await window.LatencySource.loadBundled(
+          this.options.mode,
+          this.options.dataBase,
+          { fresh },
+        );
+      } catch (error) {
+        console.warn("chains view measurement:", error);
+        return null;
+      }
+    }
+
+    // Hands the chain list the chains and what the measurement saw of each.
+    reportChains() {
+      this.options.onChains?.(this.model, (piece) =>
+        this.model.run(piece, this.measured),
+      );
     }
 
     // ── What is drawn ───────────────────────────────────────────────────────────
@@ -229,8 +261,13 @@
       }
 
       const rates = SD.activities.explore.chainList.rateSpan(piece.rates);
+      const run = this.model.run(piece, this.measured);
+      const ran = run
+        ? `measured ${SD.activities.explore.chainList.rateSpan([...new Set(run.rates)])}`
+        : "";
       const meta = [
         piece.kind === "fragment" ? "no clock" : rates,
+        ran,
         `${piece.ownerIds.size} node${piece.ownerIds.size === 1 ? "" : "s"}`,
         `${piece.eventIds.size} event${piece.eventIds.size === 1 ? "" : "s"}`,
       ].filter(Boolean);
@@ -311,6 +348,11 @@
     }
 
     async reloadMeasurement() {
+      this.measured = await this.loadMeasurement(true);
+      if (this.model) {
+        this.reportChains();
+        this.renderHead(this.piece, this.childReading);
+      }
       await this.child?.reloadMeasurement?.();
     }
 

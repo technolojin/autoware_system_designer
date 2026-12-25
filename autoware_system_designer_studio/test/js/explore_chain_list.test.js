@@ -82,9 +82,21 @@ test("a row names its piece, its rate and what its design leaves unsound", () =>
     nodes: 2,
     events: 4,
     findings: 1,
+    measured: "",
     status: "finding",
     summary: "2 nodes · 1 finding",
   });
+  // A clock that left its declared rate outranks the findings of the design.
+  const strayed = rowOf(m.get("/comp/lidar:scan"), {
+    rates: [7.5],
+    state: "off",
+  });
+  assert.deepEqual(
+    [strayed.status, strayed.measured, strayed.summary],
+    ["strayed", "7.5Hz", "2 nodes · 1 finding · ran at 7.5Hz"],
+  );
+  const kept = rowOf(m.get("/comp/imu:tick"), { rates: [99], state: "kept" });
+  assert.deepEqual([kept.status, kept.measured], ["sound", "99Hz"]);
   const trivial = rowOf(m.get("/comp/imu:tick"));
   assert.deepEqual(
     [trivial.kind, trivial.status, trivial.summary],
@@ -123,6 +135,13 @@ test("the rows are grouped by component and kept by kind, word, finding and node
     ["lidar", ["/comp/lidar:scan"]],
   ]);
   assert.deepEqual(groupsOf(m, { text: "nothing" }), []);
+  // A chain whose clock strayed in the measurement is a finding too.
+  const runOf = (piece) =>
+    piece.key === "/comp/imu:tick" ? { rates: [0], state: "silent" } : null;
+  assert.deepEqual(
+    keys(groupsOf(m, { findings: true, runOf })).map(([name]) => name),
+    ["filter", "imu", "lidar"],
+  );
 });
 
 test("rates read as one span and a title drops its namespace", () => {
