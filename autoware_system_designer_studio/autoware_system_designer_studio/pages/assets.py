@@ -192,6 +192,7 @@ WORKBENCH_SCRIPTS = (
         "js/diagrams/diagram_base.js",
         "js/diagrams/elk_canvas.js",
         "js/diagrams/event_graph.js",
+        "js/diagrams/chain_model.js",
         "js/diagrams/timing_model.js",
         "js/diagrams/latency_source.js",
         "js/diagrams/link_load.js",

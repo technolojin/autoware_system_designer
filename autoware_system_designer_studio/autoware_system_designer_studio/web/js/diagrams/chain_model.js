@@ -1,0 +1,347 @@
+// Chain Model Module
+// The event graph of a system cut into the pieces a reader asks about one at
+// a time. A chain is what one set of peer clock roots paces: the events a
+// clock of the set reaches. A fragment is a connected group of linked events
+// no clock reaches. Every linked event is in at least one chain or in exactly
+// one fragment. Each piece carries its findings, what its design leaves
+// unsound, and its context: the events next to it that belong to another
+// piece, which a drawing of the piece shows as its surroundings.
+// Free of the DOM, so the same module runs under node for the unit tests.
+
+(function () {
+  // Namespace depth a component is cut at.
+  const COMPONENT_DEPTH = 1;
+
+  // What a finding says, by kind.
+  const FINDINGS = {
+    unclocked: "no clock reaches these events",
+    mismatch: "an and gate whose triggers run at different rates",
+    unpaced: "an and gate that waits for a trigger no clock reaches",
+    untyped: "a process whose trigger type is not declared",
+  };
+
+  // The component a path lies in: its leading namespace.
+  function componentOf(path, depth = COMPONENT_DEPTH) {
+    return `/${String(path || "")
+      .split("/")
+      .filter(Boolean)
+      .slice(0, depth)
+      .join("/")}`;
+  }
+
+  // The longest namespace every path lies in, "/" when they share none.
+  function commonPath(paths) {
+    const split = paths.map((path) => path.split("/").filter(Boolean));
+    const first = split[0] || [];
+    let depth = 0;
+    while (
+      depth < first.length &&
+      split.every((segments) => segments[depth] === first[depth])
+    ) {
+      depth += 1;
+    }
+    return `/${first.slice(0, depth).join("/")}`;
+  }
+
+  class ChainModel {
+    static FINDINGS = FINDINGS;
+    static componentOf = componentOf;
+
+    // The title of the chain of `sourceIds`: its source's path and event, or
+    // for peer sources the paths folded into one, the segments they differ in
+    // braced: `/sensing/lidar/{left,right,top}/lidar:decoder_0`.
+    static title(graph, sourceIds) {
+      const sources = sourceIds.map((id) => ({
+        path: graph.ownerOf(id)?.path || "",
+        name: graph.events.get(id)?.name || "",
+      }));
+      if (sources.length === 1) {
+        return `${sources[0].path}:${sources[0].name}`;
+      }
+      const names = [...new Set(sources.map((s) => s.name))];
+      const split = sources.map((s) => s.path.split("/"));
+      const depth = Math.max(...split.map((s) => s.length));
+      const same = (index) =>
+        split.every(
+          (s) => s.length === split[0].length && s[index] === split[0][index],
+        );
+      let head = 0;
+      while (head < depth && same(head)) head += 1;
+      let tail = 0;
+      while (
+        tail < depth - head &&
+        same(split[0].length - 1 - tail) &&
+        split.every((s) => s.length === split[0].length)
+      ) {
+        tail += 1;
+      }
+      const middle = [
+        ...new Set(
+          split.map((s) => s.slice(head, s.length - tail).join("/") || "·"),
+        ),
+      ].sort();
+      const path = [
+        ...split[0].slice(0, head),
+        `{${middle.join(",")}}`,
+        ...split[0].slice(split[0].length - tail),
+      ].join("/");
+      return `${path}:${names.join("|")}`;
+    }
+
+    constructor(graph) {
+      this.graph = graph;
+      this.chains = []; // clock-rooted chains, by component then title
+      this.fragments = []; // unclocked fragments, the largest first
+      this.byKey = new Map();
+      this.keysOfEvent = new Map(); // eventId → [key] of the pieces holding it
+      this.build();
+    }
+
+    // ── Construction ────────────────────────────────────────────────────────────
+
+    build() {
+      const { graph } = this;
+      this.chains = [];
+      this.fragments = [];
+      this.byKey.clear();
+      this.keysOfEvent.clear();
+
+      const chainOfRoot = new Map();
+      graph.peerRoots().forEach((sourceIds) => {
+        const chain = this._piece("chain", this._eventKey(sourceIds[0]));
+        chain.sourceIds = [...sourceIds];
+        chain.title = ChainModel.title(graph, sourceIds);
+        chain.rates = [
+          ...new Set(
+            sourceIds
+              .map((id) => graph.events.get(id)?.frequency)
+              .filter((rate) => rate !== null && rate !== undefined),
+          ),
+        ].sort((a, b) => a - b);
+        sourceIds.forEach((id) => chainOfRoot.set(id, chain));
+        this.chains.push(chain);
+      });
+      graph.clocksOf.forEach((roots, eventId) => {
+        roots.forEach((rootId) =>
+          chainOfRoot.get(rootId)?.eventIds.add(eventId),
+        );
+      });
+
+      this._fragments().forEach((eventIds) => {
+        const ordered = this._ordered(eventIds);
+        const fragment = this._piece(
+          "fragment",
+          `~${this._eventKey(ordered[0])}`,
+        );
+        fragment.eventIds = eventIds;
+        fragment.sourceIds = [];
+        fragment.rates = [];
+        this.fragments.push(fragment);
+      });
+
+      [...this.chains, ...this.fragments].forEach((piece) =>
+        this._describe(piece),
+      );
+      this.chains.sort(
+        (a, b) =>
+          a.component.localeCompare(b.component) ||
+          a.title.localeCompare(b.title),
+      );
+      this.fragments.sort(
+        (a, b) =>
+          b.eventIds.size - a.eventIds.size || a.title.localeCompare(b.title),
+      );
+      [...this.chains, ...this.fragments].forEach((piece) => {
+        this.byKey.set(piece.key, piece);
+        piece.eventIds.forEach((id) => {
+          if (!this.keysOfEvent.has(id)) this.keysOfEvent.set(id, []);
+          this.keysOfEvent.get(id).push(piece.key);
+        });
+      });
+      return this;
+    }
+
+    _piece(kind, key) {
+      return {
+        kind,
+        key,
+        title: "",
+        eventIds: new Set(),
+        contextIds: new Set(),
+        ownerIds: new Set(),
+        components: [],
+        component: "/",
+        endIds: [],
+        findings: [],
+        trivial: false,
+      };
+    }
+
+    // What names an event across builds: ids are name hashes that change with
+    // the design, the path of the owner and the name of the event stay.
+    _eventKey(eventId) {
+      const event = this.graph.events.get(eventId);
+      return `${this.graph.ownerOf(eventId)?.path || ""}:${event?.name || eventId}`;
+    }
+
+    _ordered(eventIds) {
+      return [...eventIds].sort((a, b) =>
+        this._eventKey(a).localeCompare(this._eventKey(b)),
+      );
+    }
+
+    // The linked events no clock reaches, as the sets the relations between
+    // them join: triggers either way and queue reads.
+    _fragments() {
+      const { graph } = this;
+      const loose = new Set(
+        [...graph.activeIds].filter((id) => !graph.clocksOf.has(id)),
+      );
+      const seen = new Set();
+      const sets = [];
+      loose.forEach((startId) => {
+        if (seen.has(startId)) return;
+        const set = new Set([startId]);
+        const stack = [startId];
+        seen.add(startId);
+        while (stack.length) {
+          this._neighbours(stack.pop()).forEach((nextId) => {
+            if (!loose.has(nextId) || seen.has(nextId)) return;
+            seen.add(nextId);
+            set.add(nextId);
+            stack.push(nextId);
+          });
+        }
+        sets.push(set);
+      });
+      return sets;
+    }
+
+    // The events one relation away from an event, in either direction.
+    _neighbours(eventId) {
+      const { graph } = this;
+      return [
+        ...(graph.pred.get(eventId) || []),
+        ...(graph.succ.get(eventId) || []),
+        ...graph.queuesReadBy(eventId),
+        ...graph.readersOfQueue(eventId),
+      ];
+    }
+
+    // Everything of a piece that follows from the events it holds.
+    _describe(piece) {
+      const { graph } = this;
+      const paths = new Set();
+      piece.eventIds.forEach((id) => {
+        const event = graph.events.get(id);
+        piece.ownerIds.add(event.ownerId);
+        paths.add(graph.ownerOf(id)?.path || "");
+        this._neighbours(id).forEach((nextId) => {
+          if (!piece.eventIds.has(nextId)) piece.contextIds.add(nextId);
+        });
+      });
+      piece.components = [
+        ...new Set([...paths].map((path) => componentOf(path))),
+      ].sort();
+      piece.endIds = [...piece.eventIds].filter((id) =>
+        graph.chainEndIds.has(id),
+      );
+
+      if (piece.kind === "chain") {
+        const home = new Set(
+          piece.sourceIds.map((id) => graph.events.get(id).ownerId),
+        );
+        piece.trivial = [...piece.ownerIds].every((id) => home.has(id));
+        piece.component = componentOf(
+          graph.ownerOf(piece.sourceIds[0])?.path || "",
+        );
+      } else {
+        // Named by what its events share: the event itself, their node,
+        // their namespace, or the first of the nodes when they share none.
+        const ordered = this._ordered(piece.eventIds);
+        const owners = [...paths].sort();
+        const within = commonPath(owners);
+        if (ordered.length === 1) piece.title = this._eventKey(ordered[0]);
+        else if (owners.length === 1 || within !== "/") piece.title = within;
+        else piece.title = `${owners[0]} +${owners.length - 1}`;
+        piece.component = componentOf(within === "/" ? owners[0] : within);
+        piece.findings.push({ kind: "unclocked", eventId: ordered[0] });
+      }
+
+      this._ordered(piece.eventIds).forEach((id) => {
+        const event = graph.events.get(id);
+        if (graph.rateMismatch(event)) {
+          piece.findings.push({ kind: "mismatch", eventId: id });
+        }
+        if (piece.kind === "chain" && this._unpaced(event)) {
+          piece.findings.push({ kind: "unpaced", eventId: id });
+        }
+        if (event.kind === "process" && !event.type) {
+          piece.findings.push({ kind: "untyped", eventId: id });
+        }
+      });
+    }
+
+    // An and gate fires once every trigger has arrived, so one no clock
+    // reaches holds it for good. A latch gates the event once and is left out.
+    _unpaced(event) {
+      if (event.type !== "and") return false;
+      const latches = new Set(event.latches || []);
+      return (this.graph.pred.get(event.id) || []).some(
+        (id) => !latches.has(id) && !this.graph.clocksOf.has(id),
+      );
+    }
+
+    // ── Queries ─────────────────────────────────────────────────────────────────
+
+    get(key) {
+      return this.byKey.get(key) || null;
+    }
+
+    // The pieces holding an event: the chains of every clock reaching it, or
+    // the fragment it lies in.
+    of(eventId) {
+      return (this.keysOfEvent.get(String(eventId)) || []).map((key) =>
+        this.byKey.get(key),
+      );
+    }
+
+    // The pieces with an event of one of `ownerIds`.
+    through(ownerIds) {
+      const owners = ownerIds instanceof Set ? ownerIds : new Set(ownerIds);
+      return [...this.chains, ...this.fragments].filter((piece) =>
+        [...piece.ownerIds].some((id) => owners.has(id)),
+      );
+    }
+
+    // The piece a stored key names. A key written before the design changed
+    // may name a clock that has since joined other peers: the chain holding
+    // that clock answers to it.
+    resolve(key) {
+      if (!key) return null;
+      const exact = this.byKey.get(key);
+      if (exact) return exact;
+      return (
+        this.chains.find((chain) =>
+          chain.sourceIds.some((id) => this._eventKey(id) === key),
+        ) || null
+      );
+    }
+
+    summary() {
+      const trivial = this.chains.filter((chain) => chain.trivial).length;
+      return {
+        chains: this.chains.length - trivial,
+        trivial,
+        fragments: this.fragments.length,
+        events: this.graph.activeIds.size,
+      };
+    }
+  }
+
+  if (typeof module !== "undefined" && module.exports) {
+    module.exports = { ChainModel };
+  } else {
+    window.ChainModel = ChainModel;
+  }
+})();
