@@ -17,7 +17,8 @@
 // `onFilter`; one that shows the flow of the selected links follows
 // `setLinkFlow`.
 // `saveImage` downloads the drawing of a module that exports one, and
-// `onLoad` reports each finished load.
+// `onLoad` reports each finished load. `send` calls a method of the module
+// shown, for what one diagram alone takes.
 (function () {
   const SD = window.SD;
   const { element, loadingOverlay } = SD.widgets;
@@ -61,7 +62,8 @@
   }
 
   // `openPeripheral(name)` shows a peripheral in the E/E view; `controls` is
-  // the side-panel element a module puts its controls in.
+  // the side-panel element a module puts its controls in; `extras()` gives
+  // the options a module takes beside the host's own.
   function diagramHost(
     main,
     inspector,
@@ -69,6 +71,7 @@
     store,
     openPeripheral,
     controls,
+    extras = () => ({}),
   ) {
     const container = element("div", "diagram-container");
     const loading = loadingOverlay("Loading...");
@@ -185,6 +188,7 @@
           },
           onFilter: (matches) => current === module && reportFilter(matches),
           controlsSlot: controls,
+          ...extras(),
         });
         const current = module;
         current.setFlow?.(flowOn);
@@ -382,6 +386,11 @@
       module?.setFlow?.(flowOn);
     }
 
+    // Calls `method` of the module shown, where it has one.
+    function send(method, ...args) {
+      return module?.[method]?.(...args);
+    }
+
     // Fades what the words of `text` do not match on a module that filters.
     function setFilter(text) {
       filterText = String(text || "").trim();
@@ -400,6 +409,7 @@
       setLinkTransports,
       setLinkFlow,
       setFilter,
+      send,
       onFilter: (listener) => filterListeners.push(listener),
       onLinkLoads: (listener) => linkLoadListeners.push(listener),
       canSaveImage,

@@ -2,7 +2,7 @@
 // Event-chain latency view drawn as a timeline: time runs left to right, every
 // process gate is a block as wide as its run, and the gaps between blocks are
 // the transport, alignment and sampling delays that separate them. Every chain
-// of the system is drawn: one group per clock root, from its periodic source
+// of the system is drawn, or the one chosen alone: one group per clock root, from its periodic source
 // to its deepest ends, stacked down the page on a shared axis; clocks whose
 // streams one gate merges share a group and meet at that gate. Within a group
 // the chain into the sink the axis is driven by is the spine; the branches
@@ -120,6 +120,12 @@
       this.activeGroup = null;
       this.hopLimit = null;
       this.showTrivial = false;
+      // The clock roots of the one chain drawn, null to draw them all.
+      this.chainSources = options.chain?.sourceIds?.length
+        ? new Set(options.chain.sourceIds)
+        : null;
+      // The state follows what there is to show until one is chosen.
+      this.stateChosen = false;
       this.state = "logical";
       this.driver = "mean";
       this.measured = null; // loaded measurement, see latency_source.js
@@ -256,10 +262,19 @@
       const solver = new T.ChainSolver(this.graph, this.costs());
       const specs = this.graph
         .peerRoots()
-        .map((ids) => ({ sourceIds: ids, key: ids.join("|") }));
+        .map((ids) => ({ sourceIds: ids, key: ids.join("|") }))
+        .filter(
+          (spec) =>
+            !this.chainSources ||
+            spec.sourceIds.some((id) => this.chainSources.has(id)),
+        );
 
       if (!specs.length) {
-        this.showError("The design declares no events to chain.");
+        this.showError(
+          this.chainSources
+            ? "No clock paces this chain, so it has no time to draw."
+            : "The design declares no events to chain.",
+        );
         return;
       }
 
@@ -300,6 +315,18 @@
           hop.id = `sq_hop_${index}_${hopIndex}`;
         });
       });
+      // A chain shown on its own that the measurement holds no run of opens
+      // on its declared rates.
+      if (
+        this.chainSources &&
+        this.state === "measured" &&
+        !this.stateChosen &&
+        !this.groups.some((group) => group.measured)
+      ) {
+        this.state = "rates";
+        this.solveAndRender();
+        return;
+      }
       const visible = this.visibleGroups();
       this.activeGroup =
         visible.find((group) => group.key === activeKey) ||
@@ -312,41 +339,7 @@
     // the paths folded into one, the segments they differ in braced:
     // `/sensing/lidar/{left,right,top}/lidar:decoder_0`.
     groupTitle(sourceIds) {
-      const sources = sourceIds.map((id) => ({
-        path: this.graph.ownerOf(id)?.path || "",
-        name: this.graph.events.get(id)?.name || "",
-      }));
-      if (sources.length === 1) {
-        return `${sources[0].path}:${sources[0].name}`;
-      }
-      const names = [...new Set(sources.map((s) => s.name))];
-      const split = sources.map((s) => s.path.split("/"));
-      const depth = Math.max(...split.map((s) => s.length));
-      const same = (index) =>
-        split.every(
-          (s) => s.length === split[0].length && s[index] === split[0][index],
-        );
-      let head = 0;
-      while (head < depth && same(head)) head += 1;
-      let tail = 0;
-      while (
-        tail < depth - head &&
-        same(split[0].length - 1 - tail) &&
-        split.every((s) => s.length === split[0].length)
-      ) {
-        tail += 1;
-      }
-      const middle = [
-        ...new Set(
-          split.map((s) => s.slice(head, s.length - tail).join("/") || "·"),
-        ),
-      ].sort();
-      const path = [
-        ...split[0].slice(0, head),
-        `{${middle.join(",")}}`,
-        ...split[0].slice(split[0].length - tail),
-      ].join("/");
-      return `${path}:${names.join("|")}`;
+      return window.ChainModel.title(this.graph, sourceIds);
     }
 
     // The rate line of a group: the sources' declared rates, each counted.
@@ -386,9 +379,23 @@
     visibleGroups() {
       return this.groups.filter(
         (group) =>
-          (this.showTrivial || !group.trivial) &&
+          (this.chainSources || this.showTrivial || !group.trivial) &&
           (this.state !== "measured" || group.measured),
       );
+    }
+
+    // Draws the chain of `chain` alone, every chain with none.
+    setChain(chain) {
+      this.chainSources = chain?.sourceIds?.length
+        ? new Set(chain.sourceIds)
+        : null;
+      this.activeGroup = null;
+      this.selectedId = null;
+      this.highlightEdges = null;
+      this.enumerated = null;
+      this.pxPerMs = null;
+      if (this.measured && !this.stateChosen) this.state = "measured";
+      this.solveAndRender();
     }
 
     // Why the measured state draws no chain, null while it draws one.
@@ -3035,6 +3042,7 @@
     setState(state) {
       if (this.state === state) return;
       if (state === "measured" && !this.measured) return;
+      this.stateChosen = true;
       this.state = state;
       this.pxPerMs = null;
       this.solveAndRender();
@@ -3136,7 +3144,7 @@
       bar.appendChild(
         row(
           label("Chains"),
-          this.buildTrivialToggle(),
+          ...(this.chainSources ? [] : [this.buildTrivialToggle()]),
           this.buildHopLimit(),
           button("enumerate chains", () => this.enumerate()),
           button(

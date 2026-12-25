@@ -7,13 +7,31 @@
 // above them. The switches of what the diagram draws on its links sit in the
 // foot. The subsystems view of a system
 // lists the components the mode declares as subsystems, per compute unit, and
-// shows the selected one. With a daemon, the mode's measurement follows the
-// launches that record it.
+// shows the selected one. The chains view is driven by the chain list over
+// its controls: the store's `chain` is the piece drawn, none the overview,
+// and `reading` the way it is drawn. With a daemon, the mode's measurement
+// follows the launches that record it.
 (function () {
   const SD = window.SD;
   const { element, section } = SD.widgets;
-  const { diagramHost, entitySearch, depthSelector, measureFollow } =
+  const { diagramHost, entitySearch, depthSelector, measureFollow, chainList } =
     SD.activities.explore;
+
+  const CHAINS_VIEW = "chain_view";
+  // Diagrams the chains view took the place of, with the reading each was.
+  const FORMER_DIAGRAMS = { logic_diagram: "", sequence_diagram: "time" };
+
+  // A link to a diagram the chains view replaced opens the chains view on
+  // the reading that diagram was; called before the store reads the URL.
+  function redirectFormerDiagram() {
+    const url = new URL(window.location.href);
+    const former = url.searchParams.get("diagram");
+    if (!(former in FORMER_DIAGRAMS)) return;
+    url.searchParams.set("diagram", CHAINS_VIEW);
+    if (FORMER_DIAGRAMS[former] && !url.searchParams.has("reading"))
+      url.searchParams.set("reading", FORMER_DIAGRAMS[former]);
+    history.replaceState(null, "", url.toString());
+  }
 
   // Inspector view: the selected element's info cards, or, when nothing is selected, the
   // shown system's with its definition file and a prompt.
@@ -288,16 +306,19 @@
     order: 10,
     daemon: false,
     inspector: true,
-    views: (config) => ({
-      key: "diagram",
-      fallback: config.defaultDiagram,
-      items: config.diagrams.map((d) => ({
-        value: d.type,
-        label: d.short,
-        title: d.label,
-        icon: d.icon,
-      })),
-    }),
+    views: (config) => {
+      redirectFormerDiagram();
+      return {
+        key: "diagram",
+        fallback: config.defaultDiagram,
+        items: config.diagrams.map((d) => ({
+          value: d.type,
+          label: d.short,
+          title: d.label,
+          icon: d.icon,
+        })),
+      };
+    },
     mount({ side, main, inspector }, { config, store }) {
       store.define("depth", "");
       store.define("unlinked", "");
@@ -308,6 +329,10 @@
       store.define("subsystem", "");
       // Shared with the E/E activity: the focused peripheral.
       store.define("peripheral", "");
+      // The piece the chains view draws, none for its overview, and the
+      // reading it is drawn in, the logic one unless named.
+      store.define("chain", "");
+      store.define("reading", "", (v) => v === "" || v === "time");
       store.syncUrl();
 
       function openPeripheral(name) {
@@ -318,6 +343,7 @@
         });
       }
       const controls = diagramControls();
+      const chains = chainList(config, store);
       const host = diagramHost(
         main,
         inspectorView(inspector, config, openPeripheral),
@@ -325,6 +351,15 @@
         store,
         openPeripheral,
         controls.slot,
+        () => ({
+          chain: store.get("chain"),
+          reading: store.get("reading"),
+          onChains: chains.setModel,
+          onChain: (key) => store.set("chain", key),
+          onChainFilter: chains.setThrough,
+          onReading: (reading) =>
+            store.navigate({ reading: reading === "time" ? "time" : "" }),
+        }),
       );
       const layered = () =>
         config.diagrams.find((d) => d.type === store.get("diagram"))?.layered;
@@ -393,7 +428,7 @@
       const stack = element("div", "explore-side-stack");
       const foot = element("div", "explore-side-foot");
       const subsystems = subsystemSelector(config, store);
-      side.append(controls.pane, stack, subsystems, foot);
+      side.append(chains.pane, controls.pane, stack, subsystems, foot);
       const panes = SD.widgets.stackSplit(stack, "explore.componentShare");
       panes.upper.classList.add("component-pane");
       panes.lower.classList.add("search-pane");
@@ -408,6 +443,7 @@
         panes.lower.hidden = !diagram?.searchable;
         panes.upper.hidden = !diagram?.layered;
         stack.hidden = panes.lower.hidden && panes.upper.hidden;
+        chains.pane.hidden = current !== CHAINS_VIEW;
         subsystems.hidden =
           current !== SUBSYSTEMS_VIEW || config.kind === "subsystem";
       }
@@ -469,6 +505,15 @@
           if (!layered()) return;
           if (main.hidden) stale = true;
           else redraw();
+        }),
+      );
+      // The chains view draws the stored piece in place; a change made while
+      // it is hidden is drawn by the reload of the next show.
+      ["chain", "reading"].forEach((key) =>
+        store.onChange(key, () => {
+          if (store.get("diagram") !== CHAINS_VIEW) return;
+          if (main.hidden) stale = true;
+          else host.send("setChain", store.get("chain"), store.get("reading"));
         }),
       );
       store.onChange("entity", (key) => {

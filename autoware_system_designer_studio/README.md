@@ -51,7 +51,7 @@ stylesheet per area; `pages/assets.py` declares the load order of each page.
 | Path                               | Role                                                                                   |
 | ---------------------------------- | -------------------------------------------------------------------------------------- |
 | `js/core/`                         | `SD` namespace, page events, theme, editor links, selection store, daemon client       |
-| `js/diagrams/`                     | `DiagramBase`, the three diagram modules (registered on `SD.diagrams`), `SD.wiring`    |
+| `js/diagrams/`                     | `DiagramBase`, the diagram modules (registered on `SD.diagrams`), `SD.wiring`          |
 | `js/inspector/`                    | info panel of the selected element                                                     |
 | `js/shell/`                        | workbench frame: activity registry and rail, system menu, panel layout, status bar     |
 | `js/widgets/`                      | building blocks activities share: controls, main view, terminal, namespace tree, marks |
@@ -69,17 +69,38 @@ live in the activity that uses them, as store keys mirrored in the URL. The syst
 system name and lists the systems of the site by package, each with its icon; a system opens on the rail item shown.
 The mode and debug level open a matrix of the modes by the debug levels, the debug columns shown when a mode
 offers more than one level, each marking what its level runs: debug nodes, debug topics over the domain bridges. A cell takes a level at or below the one the
-mode was built at (store key `debug`, empty for the built level): the node and logic diagrams fade
+mode was built at (store key `debug`, empty for the built level): the node diagram and the chains view fade
 what that level does not run, whether the mode was built at it or a launch lowers it, debug nodes and their links at `off`, the bridge entries carrying
 debug connections only at `local` and `off`, and a launch runs at it.
 
-| Activity | Rail items                                                   | Side panel                                                                              | Main area                                                                                                                                      |
-| -------- | ------------------------------------------------------------ | --------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------- |
-| Explore  | Diagrams: Nodes, Logic, Sequence (`?diagram=`)               | diagram controls, component list with depth per component, entity search, link switches | diagram canvas with the image download (PNG, SVG) in its corner; inspector shows the selected element, else the system and its definition file |
-| Launch   | Launch: Control; Monitor: Logs, Topics, Resources (`?view=`) | none                                                                                    | the view of the mode                                                                                                                           |
-| Replay   | Replay                                                       | scope tree (`?scope=`)                                                                  | boundary, bag match, configuration, run (daemon)                                                                                               |
-| E/E      | Wiring, Flows (`?ee=`)                                       | architecture, highlight, flows, environments                                            | wiring or flows diagram; inspector shows the selected element                                                                                  |
-| Build    | Build                                                        | target, compute unit, start; job list (daemon)                                          | log of the selected job (`?job=`)                                                                                                              |
+| Activity | Rail items                                                   | Side panel                                                                                          | Main area                                                                                                                                      |
+| -------- | ------------------------------------------------------------ | --------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------- |
+| Explore  | Diagrams: Nodes, Chains (`?diagram=`)                        | chain list, diagram controls, component list with depth per component, entity search, link switches | diagram canvas with the image download (PNG, SVG) in its corner; inspector shows the selected element, else the system and its definition file |
+| Launch   | Launch: Control; Monitor: Logs, Topics, Resources (`?view=`) | none                                                                                                | the view of the mode                                                                                                                           |
+| Replay   | Replay                                                       | scope tree (`?scope=`)                                                                              | boundary, bag match, configuration, run (daemon)                                                                                               |
+| E/E      | Wiring, Flows (`?ee=`)                                       | architecture, highlight, flows, environments                                                        | wiring or flows diagram; inspector shows the selected element                                                                                  |
+| Build    | Build                                                        | target, compute unit, start; job list (daemon)                                                      | log of the selected job (`?job=`)                                                                                                              |
+
+The Chains view (`?diagram=chain_view`) reads the trigger relations of the mode one piece at a time,
+in place of a drawing of all of them. A chain is what one set of peer clock roots paces, the events a
+clock of the set reaches; a fragment is a connected group of linked events no clock reaches. The chain
+list in the side panel has a row per piece under the component it starts in, with its clock rate, the
+nodes it runs through and its findings: an and gate whose triggers run at different rates, an and gate
+that waits for a trigger no clock reaches, a process whose trigger type is not declared. The switches
+over the list choose the kinds listed (chains that leave their node, chains that stay in it, fragments,
+only pieces with a finding) and the filter keeps the rows whose name holds every word. A row draws its
+piece (`?chain=`, the path and event of its first clock), and the row over the list returns to the
+overview. With no piece chosen the view shows the overview: a vertex per top-level entity of the
+structure and a link per pair of them, as wide as the trigger relations it stands for are many; a
+system of at most 300 linked events opens on all its events instead. A selection on the overview
+traces its causes and effects and narrows the list to the pieces running through it. A chosen piece is
+drawn alone in one of two readings (`?reading=`). Logic, the default, draws its events with every gate
+and queue, the events beside the piece faint around it; a piece of more than 80 events opens on its
+process events, the ports folded into the links. Time (`?reading=time`) draws the chain on the time
+axis of its logical order, its declared rates or a measurement; a fragment has no such reading. The
+head over the drawing controls names the piece and lists its findings, each selecting the event it is
+about. Links to the former logic and sequence diagrams (`?diagram=logic_diagram`,
+`?diagram=sequence_diagram`) open the view, the latter on its Time reading.
 
 The E/E activity draws an E/E architecture the system is declared for (`?architecture=`) from the
 record in the system's `deployment.json`, laid out from the record alone. Devices hosting an

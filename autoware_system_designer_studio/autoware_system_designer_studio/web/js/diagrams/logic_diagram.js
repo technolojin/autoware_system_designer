@@ -2079,19 +2079,22 @@
       });
       bar.appendChild(row(label("Trace"), ...traceButtons));
 
-      bar.appendChild(
-        row(
-          label("Group"),
-          ...Object.entries(GROUPINGS).map(([grouping, spec]) =>
-            button(
-              spec.title,
-              () => this.setGrouping(grouping),
-              this.grouping === grouping,
+      // The components level has one vertex per component: no box to cut.
+      if (this.level !== "components") {
+        bar.appendChild(
+          row(
+            label("Group"),
+            ...Object.entries(GROUPINGS).map(([grouping, spec]) =>
+              button(
+                spec.title,
+                () => this.setGrouping(grouping),
+                this.grouping === grouping,
+              ),
             ),
+            button("shortest", () => this.optimizeGrouping()),
           ),
-          button("shortest", () => this.optimizeGrouping()),
-        ),
-      );
+        );
+      }
 
       bar.appendChild(
         row(
@@ -2138,18 +2141,21 @@
         );
       }
 
-      bar.appendChild(
-        toggle(
-          this.compact && this.compactRefused
-            ? "compact layout · not applied, the drawing is too large"
-            : "compact layout",
-          this.compact,
-          async (checked) => {
-            this.compact = checked;
-            await this.layoutAndRender(true);
-          },
-        ),
-      );
+      // The components level is always placed compactly.
+      if (this.level !== "components") {
+        bar.appendChild(
+          toggle(
+            this.compact && this.compactRefused
+              ? "compact layout · not applied, the drawing is too large"
+              : "compact layout",
+            this.compact,
+            async (checked) => {
+              this.compact = checked;
+              await this.layoutAndRender(true);
+            },
+          ),
+        );
+      }
 
       if (this.options.rootPicker !== false)
         bar.appendChild(this.buildRootPicker());

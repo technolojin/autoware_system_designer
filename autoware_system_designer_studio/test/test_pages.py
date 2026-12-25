@@ -145,6 +145,10 @@ def test_config_quotes_strings_as_json(tmp_path):
     }
     assert [d["type"] for d in diagrams] == [name for name, d in assets.DIAGRAMS.items() if not d.get("subsystems")]
     assert "treemap" not in assets.DIAGRAMS
+    # The chains view draws its readings with the logic and sequence modules, which are no rail items.
+    assert "chain_view" in assets.DIAGRAMS
+    assert not {"logic_diagram", "sequence_diagram"} & set(assets.DIAGRAMS)
+    assert {"js/diagrams/logic_diagram.js", "js/diagrams/sequence_diagram.js"} <= set(assets.bundle_files())
     assert "js/diagrams/treemap.js" in assets.WORKBENCH_SCRIPTS
 
 

@@ -515,3 +515,217 @@
   margin: 0;
   padding: 4px 10px;
 }
+
+/* Chains view: the chain list over the controls of the reading shown */
+.chain-pane {
+  flex: 3 1 0;
+  min-height: 160px;
+  gap: 8px;
+  padding: 8px 0 0;
+}
+
+.chain-pane[hidden] {
+  display: none;
+}
+
+.chain-pane + .diagram-controls-pane {
+  max-height: 50%;
+  border-top: 1px solid var(--border-color);
+}
+
+.chain-pane > .panel-section-title,
+.chain-switches,
+.chain-through {
+  padding: 0 16px;
+}
+
+.chain-switches {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.chain-switch {
+  padding: 2px 8px;
+  border: 1px solid var(--border-color);
+  border-radius: 999px;
+  background: var(--bg-secondary);
+  color: var(--text-muted);
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.chain-switch:hover {
+  border-color: var(--border-hover);
+}
+
+.chain-switch[aria-pressed="true"] {
+  border-color: var(--highlight);
+  background: var(--highlight-bg);
+  color: var(--text-primary);
+}
+
+.chain-filter {
+  box-sizing: border-box;
+  width: calc(100% - 32px);
+  margin: 0 16px;
+  padding: 5px 8px;
+  border: 1px solid var(--border-color);
+  border-radius: 4px;
+  background: var(--bg-secondary);
+  color: var(--text-primary);
+  font-size: 12px;
+}
+
+.chain-through {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.chain-through[hidden] {
+  display: none;
+}
+
+.chain-through-text {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.chain-body {
+  flex: 1;
+  min-height: 0;
+  padding: 0 10px 10px 16px;
+  overflow-y: auto;
+  scrollbar-width: thin;
+  scrollbar-gutter: stable;
+}
+
+.chain-list {
+  display: flex;
+  flex-direction: column;
+}
+
+.chain-component {
+  margin-top: 10px;
+  padding-bottom: 3px;
+  border-bottom: 1px solid var(--border-color);
+  font-size: 11px;
+  font-family: var(--mono-font);
+  color: var(--text-muted);
+  overflow-wrap: anywhere;
+}
+
+.chain-row {
+  display: grid;
+  grid-template-columns: 10px minmax(0, 1fr) max-content;
+  gap: 8px;
+  align-items: baseline;
+  width: 100%;
+  padding: 5px 6px;
+  border: none;
+  border-bottom: 1px solid var(--border-color);
+  background: none;
+  color: var(--text-primary);
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.chain-row:hover {
+  background: var(--bg-tertiary);
+}
+
+.chain-row.active {
+  background: var(--highlight-bg);
+  box-shadow: inset 3px 0 0 var(--highlight);
+}
+
+.chain-name {
+  overflow-wrap: anywhere;
+}
+
+.chain-summary {
+  display: block;
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.chain-rate {
+  font-family: var(--mono-font);
+  font-size: 11px;
+  color: var(--text-secondary);
+}
+
+.chain-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  box-sizing: border-box;
+}
+
+.chain-dot-sound {
+  background: var(--state-ok);
+}
+
+.chain-dot-finding {
+  background: var(--state-warning);
+}
+
+.chain-dot-unclocked {
+  border: 1.5px solid var(--text-muted);
+}
+
+.chain-dot-overview {
+  border-radius: 2px;
+  background: var(--text-muted);
+}
+
+/* Head of the chains view over the controls of its reading */
+.chain-view-controls {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.chain-head {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 11px;
+}
+
+.chain-head-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-primary);
+  overflow-wrap: anywhere;
+}
+
+.chain-head-meta,
+.chain-head-note {
+  color: var(--text-muted);
+}
+
+.chain-drawing > summary {
+  font-size: 11px;
+  color: var(--text-secondary);
+  cursor: pointer;
+}
+
+.chain-drawing[open] > summary {
+  margin-bottom: 6px;
+}
+
+.chain-findings {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.chain-finding {
+  border-color: var(--state-warning);
+  overflow-wrap: anywhere;
+}

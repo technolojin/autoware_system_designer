@@ -44,7 +44,9 @@ DATA_GLOBAL = "systemStructureData"
 # module script loaded when the diagram is first shown, whether the module locates entities
 # (``focusEntity``), which Explore search needs, and whether it draws the design hierarchy cut at
 # a depth chosen per component (the ``componentDepth`` option). ``subsystems`` marks a diagram
-# offered to a subsystem and to a system that declares its components as subsystems.
+# offered to a subsystem and to a system that declares its components as subsystems. The chains view
+# draws its two readings with the logic and the sequence diagram modules, which it loads from beside
+# its own script.
 DIAGRAMS = {
     "node_diagram": {
         "label": "Node Diagram",
@@ -54,20 +56,12 @@ DIAGRAMS = {
         "searchable": True,
         "layered": True,
     },
-    "logic_diagram": {
-        "label": "Logic Diagram",
-        "short": "Logic",
+    "chain_view": {
+        "label": "Chains",
+        "short": "Chains",
         "icon": "M2 8h5v4H2zM13 3h5v4h-5zM13 13h5v4h-5zM7 10h3M10 5v10M10 5h3M10 15h3",
-        "script": "js/diagrams/logic_diagram.js",
+        "script": "js/diagrams/chain_view.js",
         "searchable": True,
-        "layered": False,
-    },
-    "sequence_diagram": {
-        "label": "Sequence Diagram",
-        "short": "Sequence",
-        "icon": "M5 3v14M15 3v14M5 7h9M12 5l2 2-2 2M15 13H6M8 11l-2 2 2 2",
-        "script": "js/diagrams/sequence_diagram.js",
-        "searchable": False,
         "layered": False,
     },
     "subsystem_interface": {
@@ -116,6 +110,7 @@ ACTIVITIES = {
             "js/activities/explore/diagram_host.js",
             "js/activities/explore/entity_search.js",
             "js/activities/explore/depth_selector.js",
+            "js/activities/explore/chain_list.js",
             "js/activities/explore/measure_follow.js",
             "js/activities/explore/index.js",
         ),

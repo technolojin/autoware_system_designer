@@ -271,13 +271,14 @@
       });
     }
 
-    // The path of the component a node lies in, its own where it lies in none.
+    // The name of the component a node lies in, its own where it lies in
+    // none: components are told apart by name, several may share a namespace.
     _componentOf(ownerId) {
       const { graph } = this;
       return (
-        graph.componentOf(ownerId)?.path ||
-        graph.instances.get(ownerId)?.data.path ||
-        "/"
+        graph.componentOf(ownerId)?.name ||
+        graph.instances.get(ownerId)?.data.name ||
+        ""
       );
     }
 
