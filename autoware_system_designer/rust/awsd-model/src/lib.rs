@@ -14,4 +14,9 @@
 
 //! Autoware System Designer builder: the design entity model and what reads design files into it.
 
+pub mod common;
 pub mod model;
+pub mod parser;
+pub mod registry;
+pub mod subsystem;
+pub mod workspace;
