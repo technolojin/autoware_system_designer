@@ -191,12 +191,15 @@ impl NamingLinter {
         let first = match name {
             Value::Str(name) => return Ok(NamingLinter::is_snake_case_str(name)),
             Value::List(items) => items.first(),
-            Value::Map(map) => Some(map.get_key(&Value::Int(0)).ok_or_else(|| Error::unexpected("0"))?),
+            Value::Map(map) => Some(
+                map.get_key(&Value::Int(0))
+                    .ok_or_else(|| Error::unexpected_class("KeyError", "0"))?,
+            ),
             other => {
-                return Err(Error::unexpected(format!(
-                    "'{}' object is not subscriptable",
-                    other.py_type_name()
-                )))
+                return Err(Error::unexpected_class(
+                    "TypeError",
+                    format!("'{}' object is not subscriptable", other.py_type_name()),
+                ))
             }
         };
         match first {
@@ -210,10 +213,10 @@ impl NamingLinter {
         }
 
         // The pattern of the segments takes a text only
-        Err(Error::unexpected(format!(
-            "expected string or bytes-like object, got '{}'",
-            name.py_type_name()
-        )))
+        Err(Error::unexpected_class(
+            "TypeError",
+            format!("expected string or bytes-like object, got '{}'", name.py_type_name()),
+        ))
     }
 
     /// Check variant name rules for temporary/variant configs.

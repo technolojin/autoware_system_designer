@@ -16,6 +16,7 @@
 
 #![allow(dead_code)]
 
+pub mod design;
 pub mod pipeline_harness;
 
 use std::path::{Path, PathBuf};

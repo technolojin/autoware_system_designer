@@ -403,10 +403,10 @@ fn pkgshare_pattern() -> &'static Regex {
 /// The key of a mapping from a design value: a list or a mapping cannot be one.
 fn hashable(value: &Value) -> Result<()> {
     match value {
-        Value::List(_) | Value::Map(_) => Err(Error::unexpected(format!(
-            "unhashable type: '{}'",
-            value.py_type_name()
-        ))),
+        Value::List(_) | Value::Map(_) => Err(Error::unexpected_class(
+            "TypeError",
+            format!("unhashable type: '{}'", value.py_type_name()),
+        )),
         _ => Ok(()),
     }
 }

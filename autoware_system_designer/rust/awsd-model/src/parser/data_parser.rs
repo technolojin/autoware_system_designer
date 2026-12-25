@@ -14,7 +14,7 @@
 
 //! Parser of entity configuration files: a design file becomes the configuration of its entity type.
 
-use awsd_base::common::parameter_types::{coerce_numeric_value, normalize_type_name};
+use awsd_base::common::parameter_types::{coerce_numeric_value, normalize_type_name, NumericErrorKind};
 use awsd_base::{format_source, ospath, Error, ErrorContext, Logger, Map, Result, SourceLocation, SourceMap, Value};
 
 use crate::model::config::{
@@ -50,7 +50,12 @@ fn coerce_param_value(
             let src = build_source_location(file_path, source_map, yaml_path);
             Error::validation(format!("{error}{}", format_source(Some(&src))))
         } else {
-            Error::unexpected(error.to_string())
+            let class = match error.kind {
+                NumericErrorKind::Overflow => "OverflowError",
+                NumericErrorKind::InvalidOperation => "InvalidOperation",
+                _ => "ValueError",
+            };
+            Error::unexpected_class(class, error.to_string())
         }
     })
 }
@@ -147,10 +152,10 @@ fn set_port_role(ports: &mut Value, role: &str) -> Result<()> {
         Value::Map(ports) => ports.keys().next().map_or(Ok(()), |key| Err(no_setdefault(key))),
         Value::Str(text) if text.is_empty() => Ok(()),
         Value::Str(_) => Err(no_setdefault(ports)),
-        other => Err(Error::unexpected(format!(
-            "'{}' object is not iterable",
-            other.py_type_name()
-        ))),
+        other => Err(Error::unexpected_class(
+            "TypeError",
+            format!("'{}' object is not iterable", other.py_type_name()),
+        )),
     }
 }
 
@@ -161,20 +166,23 @@ fn concatenate(first: Value, second: Value) -> Result<Value> {
             first.extend(second);
             Ok(Value::List(first))
         }
-        (Value::List(_), second) => Err(Error::unexpected(format!(
-            "can only concatenate list (not \"{}\") to list",
-            second.py_type_name()
-        ))),
+        (Value::List(_), second) => Err(Error::unexpected_class(
+            "TypeError",
+            format!("can only concatenate list (not \"{}\") to list", second.py_type_name()),
+        )),
         (Value::Str(first), Value::Str(second)) => Ok(Value::Str(first + &second)),
-        (Value::Str(_), second) => Err(Error::unexpected(format!(
-            "can only concatenate str (not \"{}\") to str",
-            second.py_type_name()
-        ))),
-        (first, second) => Err(Error::unexpected(format!(
-            "unsupported operand type(s) for +: '{}' and '{}'",
-            first.py_type_name(),
-            second.py_type_name()
-        ))),
+        (Value::Str(_), second) => Err(Error::unexpected_class(
+            "TypeError",
+            format!("can only concatenate str (not \"{}\") to str", second.py_type_name()),
+        )),
+        (first, second) => Err(Error::unexpected_class(
+            "TypeError",
+            format!(
+                "unsupported operand type(s) for +: '{}' and '{}'",
+                first.py_type_name(),
+                second.py_type_name()
+            ),
+        )),
     }
 }
 
@@ -519,7 +527,12 @@ impl ConfigParser {
     fn replace_input_output(config: &mut Value) -> Result<()> {
         let config = match config {
             Value::Map(config) => config,
-            Value::List(_) => return Err(Error::unexpected("pop expected at most 1 argument, got 2")),
+            Value::List(_) => {
+                return Err(Error::unexpected_class(
+                    "TypeError",
+                    "pop expected at most 1 argument, got 2",
+                ))
+            }
             other => return Err(PyError::attribute(other, "pop").into()),
         };
         let mut pop = |key: &str| config.remove(key).unwrap_or_else(|| Value::List(Vec::new()));
@@ -540,7 +553,10 @@ impl ConfigParser {
 /// A value as the key of a mapping; the failure of the lookup for a list or a mapping.
 pub(crate) fn hashable(key: &Value) -> Result<&Value> {
     match key {
-        Value::List(_) | Value::Map(_) => Err(Error::unexpected(format!("unhashable type: '{}'", key.py_type_name()))),
+        Value::List(_) | Value::Map(_) => Err(Error::unexpected_class(
+            "TypeError",
+            format!("unhashable type: '{}'", key.py_type_name()),
+        )),
         key => Ok(key),
     }
 }

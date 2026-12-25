@@ -271,6 +271,8 @@ pub fn run_pipeline_with(
     let manifest_dir = tmp_path.join("manifests");
     let out_root = options.out_root.clone().unwrap_or_else(|| tmp_path.join("out"));
     write_manifests(workspace, &manifest_dir);
+    // A test may rewrite a design file to the same size within one timestamp tick and build again.
+    awsd_model::parser::yaml_parser::yaml_parser().clear_cache();
 
     let target_path = workspace.join(target);
     let target_arg = if target_path.exists() {

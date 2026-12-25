@@ -55,7 +55,8 @@ pub fn save_system_structure(
 pub fn load_system_structure(input_path: &str, workspace_root: Option<&str>) -> Result<SystemStructurePayload> {
     let load = || -> Result<SystemStructurePayload> {
         let text = files::read_text(input_path)?;
-        let payload = json::loads_python(&text).map_err(Error::unexpected)?;
+        let payload = json::loads_python(&text)
+            .map_err(|message| Error::unexpected_class("json.decoder.JSONDecodeError", message))?;
         check_schema_version(&payload, input_path)?;
         Ok(expand_workspace_paths(&payload, workspace_root))
     };
@@ -73,7 +74,9 @@ pub fn load_system_structure(input_path: &str, workspace_root: Option<&str>) -> 
 pub fn extract_system_structure_data(
     payload: &SystemStructurePayload,
 ) -> Result<(InstanceData, SystemStructureMetadata)> {
-    let data = payload.get("data").ok_or_else(|| Error::unexpected("'data'"))?;
+    let data = payload
+        .get("data")
+        .ok_or_else(|| Error::unexpected_class("KeyError", "'data'"))?;
     let metadata = payload
         .get("metadata")
         .cloned()

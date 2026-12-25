@@ -59,11 +59,14 @@ pub(crate) fn unknown_keys(mapping: &Map, known: &[&str]) -> Result<Vec<Value>> 
         .collect();
     for pair in unknown.windows(2) {
         if compare_keys(&pair[1], &pair[0]).is_none() {
-            return Err(Error::unexpected(format!(
-                "'<' not supported between instances of '{}' and '{}'",
-                pair[1].py_type_name(),
-                pair[0].py_type_name()
-            )));
+            return Err(Error::unexpected_class(
+                "TypeError",
+                format!(
+                    "'<' not supported between instances of '{}' and '{}'",
+                    pair[1].py_type_name(),
+                    pair[0].py_type_name()
+                ),
+            ));
         }
     }
     unknown.sort_by(|left, right| compare_keys(left, right).unwrap_or(Ordering::Equal));
@@ -229,12 +232,12 @@ mod tests {
 
     #[test]
     fn unknown_keys_are_sorted() {
-        let Value::Map(mapping) = vmap! {"zeta" => 1i64, "base" => 2i64, "alpha" => 3i64} else {
+        let Value::Map(mapping) = vmap!("zeta" => 1i64, "base" => 2i64, "alpha" => 3i64) else {
             panic!("a mapping");
         };
         let unknown = unknown_keys(&mapping, &TABLE_KEYS).unwrap();
         assert_eq!(Value::List(unknown).py_repr(), "['alpha', 'zeta']");
-        let Value::Map(mixed) = vmap! {"zeta" => 1i64, 5i64 => 2i64} else {
+        let Value::Map(mixed) = vmap!("zeta" => 1i64, 5i64 => 2i64) else {
             panic!("a mapping");
         };
         assert_eq!(

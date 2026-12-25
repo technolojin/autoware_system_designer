@@ -260,7 +260,7 @@ impl EntityGroup {
             .enumerate()
             .min_by_key(|(index, candidate)| (policy.rank(candidate), *index))
             .map(|(_, candidate)| Rc::clone(candidate))
-            .ok_or_else(|| Error::unexpected("min() arg is an empty sequence"))
+            .ok_or_else(|| Error::unexpected_class("ValueError", "min() iterable argument is empty"))
     }
 
     /// Select and memoize; the flag marks the first resolution, which gates reporting.

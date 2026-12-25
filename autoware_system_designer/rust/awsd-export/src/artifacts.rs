@@ -275,7 +275,8 @@ impl Manifest<'_> {
 pub fn load_build_artifacts(output_root_dir: &str, system_name: &str) -> Result<BuildArtifacts> {
     let layout = ExportLayout::new(output_root_dir, system_name)?;
     let path = layout.artifacts_manifest();
-    let payload = json::loads_python(&files::read_text(&path)?).map_err(Error::unexpected)?;
+    let payload = json::loads_python(&files::read_text(&path)?)
+        .map_err(|message| Error::unexpected_class("json.decoder.JSONDecodeError", message))?;
     let tokenized_dir = match payload.get("deployment_package_path") {
         None => "",
         Some(Value::Str(directory)) => directory,

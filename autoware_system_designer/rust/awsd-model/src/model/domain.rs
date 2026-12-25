@@ -92,7 +92,7 @@ fn remap_namespace(role: &str) -> Option<&'static str> {
 ///
 /// A role that is no port role is the `KeyError` of the lookup.
 pub fn default_remap_target(role: &str, name: &str) -> Result<String> {
-    let namespace = remap_namespace(role).ok_or_else(|| Error::unexpected(pyfmt::str_repr(role)))?;
+    let namespace = remap_namespace(role).ok_or_else(|| Error::unexpected_class("KeyError", pyfmt::str_repr(role)))?;
     Ok(format!("~/{namespace}/{name}"))
 }
 

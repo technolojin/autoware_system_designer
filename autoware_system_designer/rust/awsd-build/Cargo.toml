@@ -17,3 +17,6 @@ awsd-generate.workspace = true
 indexmap.workspace = true
 regex.workspace = true
 sha2.workspace = true
+
+[dev-dependencies]
+roxmltree.workspace = true

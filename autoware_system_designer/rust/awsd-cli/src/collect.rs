@@ -548,3 +548,45 @@ pub fn run(arguments: &[String]) -> ExitCode {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use awsd_base::paths::{canonical_path, resolve_manifest_path};
+
+    use super::*;
+
+    /// A directory of a test, as text.
+    fn tmp_path(name: &str) -> String {
+        let directory = std::env::temp_dir().join(format!("awsd-collect-{}-{name}", std::process::id()));
+        directory.to_str().expect("path").to_string()
+    }
+
+    #[test]
+    fn test_to_manifest_path_relativizes_inside_anchor() {
+        let tmp_path = tmp_path("inside");
+        let target = ospath::join(&tmp_path, &["pkg_a", "x.yaml"]);
+        assert_eq!(
+            to_manifest_path(&target, Some(&tmp_path)),
+            ospath::join("pkg_a", &["x.yaml"])
+        );
+    }
+
+    #[test]
+    fn test_to_manifest_path_keeps_paths_outside_anchor_absolute() {
+        let outside = "/opt/elsewhere/x.yaml";
+        assert_eq!(to_manifest_path(outside, Some(&tmp_path("outside"))), outside);
+    }
+
+    #[test]
+    fn test_to_manifest_path_without_anchor_is_identity() {
+        assert_eq!(to_manifest_path("/ws/pkg_a/x.yaml", None), "/ws/pkg_a/x.yaml");
+    }
+
+    #[test]
+    fn test_manifest_round_trip() {
+        let tmp_path = tmp_path("round_trip");
+        let target = ospath::join(&tmp_path, &["pkg_a", "x.yaml"]);
+        let entry = to_manifest_path(&target, Some(&tmp_path));
+        assert_eq!(resolve_manifest_path(&entry, &tmp_path), canonical_path(&target));
+    }
+}

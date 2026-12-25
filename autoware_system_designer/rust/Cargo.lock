@@ -33,6 +33,7 @@ dependencies = [
  "awsd-schema",
  "indexmap",
  "regex",
+ "roxmltree",
  "sha2",
 ]
 
@@ -47,6 +48,7 @@ dependencies = [
  "awsd-model",
  "awsd-schema",
  "indexmap",
+ "roxmltree",
 ]
 
 [[package]]

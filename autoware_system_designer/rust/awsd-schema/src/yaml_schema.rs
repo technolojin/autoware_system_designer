@@ -138,9 +138,12 @@ pub fn validate_against_schema(
 fn iterable(value: Option<&Value>) -> Result<&[Value]> {
     match value {
         Some(Value::List(items)) => Ok(items),
-        Some(value @ (Value::Bool(_) | Value::Int(_) | Value::Float(_))) if value.truthy() => Err(Error::unexpected(
-            format!("'{}' object is not iterable", value.py_type_name()),
-        )),
+        Some(value @ (Value::Bool(_) | Value::Int(_) | Value::Float(_))) if value.truthy() => {
+            Err(Error::unexpected_class(
+                "TypeError",
+                format!("'{}' object is not iterable", value.py_type_name()),
+            ))
+        }
         _ => Ok(&[]),
     }
 }
@@ -328,7 +331,10 @@ fn debug_substitution_semantics(config: &Map) -> Result<Vec<SchemaIssue>> {
             let name = port.get("name").unwrap_or(&Value::Null);
             // The names are looked up, which takes a scalar.
             if name.is_list() || name.is_map() {
-                return Err(Error::unexpected(format!("unhashable type: '{}'", name.py_type_name())));
+                return Err(Error::unexpected_class(
+                    "TypeError",
+                    format!("unhashable type: '{}'", name.py_type_name()),
+                ));
             }
             debug_outputs.push(name);
         }

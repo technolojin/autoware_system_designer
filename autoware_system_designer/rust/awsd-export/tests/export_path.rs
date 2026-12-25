@@ -61,3 +61,18 @@ fn test_structure_of_another_major_version_is_refused() {
     assert_eq!(error.kind, ErrorKind::Validation);
     assert!(error.message.contains("1.7"), "{}", error.message);
 }
+
+/// The reader of the runtime package, beside this package in the repository, states the version it reads.
+#[test]
+fn test_runtime_reader_reads_the_version_the_designer_writes() {
+    let repository = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+    let reader = repository.join("autoware_system_designer_runtime/autoware_system_designer_runtime/structure.py");
+    if !reader.is_file() {
+        eprintln!("skipped: the runtime package is not beside the designer");
+        return;
+    }
+    let content = std::fs::read_to_string(&reader).unwrap();
+    let stated = regex::Regex::new(r#"(?m)^SCHEMA_VERSION = "(.+)"$"#).unwrap();
+    let version = stated.captures(&content).expect("version of the reader");
+    assert_eq!(&version[1], awsd_model::model::export_schema::SCHEMA_VERSION);
+}

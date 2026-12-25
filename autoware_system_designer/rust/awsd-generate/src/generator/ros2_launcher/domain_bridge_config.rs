@@ -40,12 +40,17 @@ pub fn domain_bridge_config(record: &Value) -> Result<Value> {
     let (origin, destination) = match domains {
         [origin, destination] => (origin, destination),
         few if few.len() < 2 => {
-            return Err(Error::unexpected(format!(
-                "not enough values to unpack (expected 2, got {})",
-                few.len()
-            )))
+            return Err(Error::unexpected_class(
+                "ValueError",
+                format!("not enough values to unpack (expected 2, got {})", few.len()),
+            ))
         }
-        _ => return Err(Error::unexpected("too many values to unpack (expected 2)")),
+        _ => {
+            return Err(Error::unexpected_class(
+                "ValueError",
+                "too many values to unpack (expected 2)",
+            ))
+        }
     };
     let mut ids = Map::new();
     for domain in domains {
@@ -54,7 +59,7 @@ pub fn domain_bridge_config(record: &Value) -> Result<Value> {
     let id_of = |name: &Value| {
         ids.get_key(name)
             .cloned()
-            .ok_or_else(|| Error::unexpected(name.py_repr()))
+            .ok_or_else(|| Error::unexpected_class("KeyError", name.py_repr()))
     };
 
     let mut topics = Map::new();

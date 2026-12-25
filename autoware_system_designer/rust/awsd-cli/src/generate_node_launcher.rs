@@ -113,7 +113,8 @@ fn collect_workspace_design_files(
     workspace_root: Option<&str>,
     tee: bool,
 ) -> awsd_base::Result<Vec<String>> {
-    let failure = |error: std::io::Error| Error::unexpected(error.to_string());
+    // An `OSError` of the temporary directory or of the start of the collection.
+    let failure = |error: std::io::Error| Error::unexpected_class(python::os_error(&error, "").kind, error.to_string());
     let manifest_dir = ManifestDir::create().map_err(failure)?;
     let program = std::env::current_exe().map_err(failure)?;
     let mut arguments = vec![
@@ -145,11 +146,14 @@ fn collect_workspace_design_files(
     if !status.success() {
         let mut words = vec![program.to_string_lossy().into_owned()];
         words.extend(arguments.iter().map(|argument| argument.to_string()));
-        return Err(Error::unexpected(format!(
-            "Command '{}' returned non-zero exit status {}.",
-            pyfmt::str_list_repr(&words),
-            status.code().unwrap_or(1)
-        )));
+        return Err(Error::unexpected_class(
+            "subprocess.CalledProcessError",
+            format!(
+                "Command '{}' returned non-zero exit status {}.",
+                pyfmt::str_list_repr(&words),
+                status.code().unwrap_or(1)
+            ),
+        ));
     }
     Ok(load_workspace_manifest(&manifest_dir.0)?.design_files)
 }

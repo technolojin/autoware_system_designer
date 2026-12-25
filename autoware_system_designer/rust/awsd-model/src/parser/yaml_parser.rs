@@ -59,6 +59,20 @@ pub(crate) fn os_error_text(error: &std::io::Error, path: &str) -> String {
     }
 }
 
+/// Name of the subclass of `OSError` Python raises for the failure of an operation on a file.
+pub(crate) fn os_error_class(error: &std::io::Error) -> &'static str {
+    match error.raw_os_error() {
+        Some(2) => "FileNotFoundError",
+        Some(17) => "FileExistsError",
+        Some(1 | 13) => "PermissionError",
+        Some(21) => "IsADirectoryError",
+        Some(20) => "NotADirectoryError",
+        Some(4) => "InterruptedError",
+        Some(110) => "TimeoutError",
+        _ => "OSError",
+    }
+}
+
 /// Number of continuation bytes the lead byte of a UTF-8 sequence announces; None for a byte that leads none.
 fn utf8_sequence_length(lead: u8) -> Option<usize> {
     match lead {
@@ -185,7 +199,8 @@ impl YamlParser {
             return Err(Error::validation(format!("Path is not a file: {path}")));
         }
 
-        let stamp = YamlParser::stamp(&path).map_err(|error| Error::unexpected(os_error_text(&error, &path)))?;
+        let stamp = YamlParser::stamp(&path)
+            .map_err(|error| Error::unexpected_class(os_error_class(&error), os_error_text(&error, &path)))?;
         if let Some(entry) = self.cached(&path, stamp) {
             LOGGER.debug(format!("Loading configuration from cache: {path}"));
             return Ok(entry);

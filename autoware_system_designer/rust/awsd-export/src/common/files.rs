@@ -31,9 +31,23 @@ pub fn os_error_text(error: &io::Error, path: &str) -> String {
     }
 }
 
+/// Name of the subclass of `OSError` Python raises for an error number.
+fn os_error_class(error: &io::Error) -> &'static str {
+    match error.raw_os_error() {
+        Some(2) => "FileNotFoundError",
+        Some(17) => "FileExistsError",
+        Some(1 | 13) => "PermissionError",
+        Some(21) => "IsADirectoryError",
+        Some(20) => "NotADirectoryError",
+        Some(4) => "InterruptedError",
+        Some(110) => "TimeoutError",
+        _ => "OSError",
+    }
+}
+
 /// The unexpected error of a failed operation on `path`.
 pub fn os_error(error: &io::Error, path: &str) -> Box<Error> {
-    Error::unexpected(os_error_text(error, path))
+    Error::unexpected_class(os_error_class(error), os_error_text(error, path))
 }
 
 /// The directory and every missing one above it; the error names the directory that could not be made.
@@ -82,9 +96,10 @@ pub fn read_text(path: &str) -> Result<String> {
     String::from_utf8(bytes).map_err(|error| {
         let at = error.utf8_error().valid_up_to();
         let byte = error.as_bytes().get(at).copied().unwrap_or(0);
-        Error::unexpected(format!(
-            "'utf-8' codec can't decode byte 0x{byte:02x} in position {at}: invalid start byte"
-        ))
+        Error::unexpected_class(
+            "UnicodeDecodeError",
+            format!("'utf-8' codec can't decode byte 0x{byte:02x} in position {at}: invalid start byte"),
+        )
     })
 }
 
@@ -103,7 +118,10 @@ pub fn rmtree_ignore_errors(path: &str) {
 pub fn rmtree(path: &str) -> Result<()> {
     let found = fs::symlink_metadata(path).map_err(|error| os_error(&error, path))?;
     if found.file_type().is_symlink() {
-        return Err(Error::unexpected("Cannot call rmtree on a symbolic link"));
+        return Err(Error::unexpected_class(
+            "OSError",
+            "Cannot call rmtree on a symbolic link",
+        ));
     }
     fs::remove_dir_all(path).map_err(|error| os_error(&error, path))
 }

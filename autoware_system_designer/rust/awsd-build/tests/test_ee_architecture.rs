@@ -27,11 +27,14 @@ use awsd_build::builder::ee_architecture::{
     EeResult,
 };
 use awsd_build::builder::modes::mode_configurations;
+use awsd_export::artifacts::{load_build_artifacts, BuildArtifacts};
 use awsd_model::model::config::{Config, EeArchitectureConfig, SystemConfig};
 use awsd_model::parser::data_parser::ConfigParser;
 use awsd_model::registry::config_registry::{ConfigRegistry, RegistryOptions};
 use indexmap::IndexMap;
 
+use common::design::{replace_in_file, write_text};
+use common::pipeline_harness::{run_pipeline, stage_case, PipelineRun};
 use common::TempDir;
 
 macro_rules! head {
@@ -1907,4 +1910,261 @@ fn test_rejected_hardware_descriptions() {
         let message = refused(try_described(&tmp, &DESCRIBED.replacen(old, new, 1)));
         assert!(message.contains(expected), "{new:?}: {message}");
     }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// The architectures of a deployment in its export
+
+const DEPLOYMENTS: &str = "units_pkg/multi.deployments.yaml";
+
+/// The compute unit case with the architecture of two devices and a deployments table listing `architectures`.
+fn stage_with_deployment(tmp: &TempDir, architectures: &str) -> PathBuf {
+    let workspace = stage_case("compute_units", tmp.root());
+    let package = workspace.join("units_pkg");
+    write_text(&package.join("Bench.ee_architecture.yaml"), TWO_DEVICES);
+    write_text(
+        &package.join("multi.deployments.yaml"),
+        &format!(
+            "autoware_system_design_format: 0.5.0\n\nbase: Multi.system\n\n\
+             ee_architectures: {architectures}\n\ndeploy_list:\n  - name: bench\n"
+        ),
+    );
+    workspace
+}
+
+fn artifacts_of(run: &PipelineRun) -> BuildArtifacts {
+    load_build_artifacts(run.out_root.to_str().expect("path"), &run.system_name).expect("artifacts of the build")
+}
+
+fn architecture_names(run: &PipelineRun) -> Vec<String> {
+    let architectures = artifacts_of(run).ee_architectures;
+    architectures.iter().map(|record| at(record, "name").py_str()).collect()
+}
+
+/// Messages the designer warned of in a run, from the loggers of the modules a deployment resolves its
+/// architectures in.
+fn build_warnings(run: &PipelineRun) -> Vec<String> {
+    let names = [
+        "deploy",
+        "registry.config_registry",
+        "builder.ee_architecture",
+        "builder.instances.instance_tree",
+    ];
+    let listened = |record: &&Record| {
+        let module = record.logger.strip_prefix("autoware_system_designer.");
+        record.level >= Level::Warning && module.is_some_and(|module| names.contains(&module))
+    };
+    run.records
+        .iter()
+        .filter(listened)
+        .map(|record| record.message.clone())
+        .collect()
+}
+
+#[test]
+fn test_export_carries_the_architectures_of_the_deployment() {
+    let tmp = TempDir::new("export_carries_the_architectures_of_the_deployment");
+    let workspace = stage_with_deployment(&tmp, "[Bench.ee_architecture]");
+    let run = run_pipeline(&workspace, DEPLOYMENTS, tmp.root()).expect("pipeline run");
+
+    let artifacts = artifacts_of(&run);
+    assert_eq!(architecture_names(&run), ["Bench"]);
+    assert_eq!(
+        column(at(&artifacts.ee_architectures[0], "environments"), "compute_units"),
+        [j(r#"["main_ecu"]"#), j(r#"["sub_ecu"]"#)]
+    );
+}
+
+#[test]
+fn test_system_only_target_exports_no_architecture() {
+    let tmp = TempDir::new("system_only_target_exports_no_architecture");
+    let workspace = stage_with_deployment(&tmp, "[Bench.ee_architecture]");
+    let run = run_pipeline(&workspace, "units_pkg/Multi.system.yaml", tmp.root()).expect("pipeline run");
+    assert!(artifacts_of(&run).ee_architectures.is_empty());
+}
+
+#[test]
+fn test_architecture_failing_to_resolve_warns_and_is_left_out() {
+    let tmp = TempDir::new("architecture_failing_to_resolve_warns_and_is_left_out");
+    let workspace = stage_with_deployment(&tmp, "[Ghost.ee_architecture, Bench.ee_architecture]");
+    let run = run_pipeline(&workspace, DEPLOYMENTS, tmp.root()).expect("pipeline run");
+    let messages = build_warnings(&run);
+    assert!(
+        messages
+            .iter()
+            .any(|message| message.contains("E/E architecture 'Ghost' is left out of the build")),
+        "{messages:?}"
+    );
+    assert_eq!(architecture_names(&run), ["Bench"]);
+}
+
+#[test]
+fn test_architectures_are_looked_up_in_the_package_of_the_deployments_table_only() {
+    let tmp = TempDir::new("architectures_are_looked_up_in_the_package_of_the_table_only");
+    let workspace = stage_with_deployment(&tmp, "[Bench.ee_architecture, Remote.ee_architecture]");
+    write_text(
+        &workspace.join("other_pkg").join("Remote.ee_architecture.yaml"),
+        &TWO_DEVICES.replace("name: Bench", "name: Remote"),
+    );
+    let run = run_pipeline(&workspace, DEPLOYMENTS, tmp.root()).expect("pipeline run");
+    let messages = build_warnings(&run);
+    assert!(
+        messages
+            .iter()
+            .any(|message| message.contains("E/E architecture 'Remote' is left out of the build")),
+        "{messages:?}"
+    );
+    assert_eq!(architecture_names(&run), ["Bench"]);
+}
+
+#[test]
+fn test_broken_architecture_file_warns_and_is_skipped() {
+    let tmp = TempDir::new("broken_architecture_file_warns_and_is_skipped");
+    let workspace = stage_with_deployment(&tmp, "[Bench.ee_architecture]");
+    write_text(
+        &workspace.join("units_pkg").join("Broken.ee_architecture.yaml"),
+        "name: [unclosed\n",
+    );
+    let run = run_pipeline(&workspace, DEPLOYMENTS, tmp.root()).expect("pipeline run");
+    let messages = build_warnings(&run);
+    assert!(
+        messages
+            .iter()
+            .any(|message| message.contains("Skipping E/E design file")),
+        "{messages:?}"
+    );
+    assert_eq!(architecture_names(&run), ["Bench"]);
+}
+
+#[test]
+fn test_export_resolves_device_entities_of_the_workspace() {
+    let tmp = TempDir::new("export_resolves_device_entities_of_the_workspace");
+    let workspace = stage_case("compute_units", tmp.root());
+    let package = workspace.join("units_pkg");
+    write_text(&package.join("Switch.device.yaml"), SWITCH_DEVICE);
+    write_text(&package.join("Board.device.yaml"), BOARD_DEVICE);
+    write_text(&package.join("Bench.ee_architecture.yaml"), WIRED);
+    let system = package.join("Multi.system.yaml");
+    let text = std::fs::read_to_string(&system).expect("system file");
+    write_text(
+        &system,
+        &text.replacen("\ncomponents:\n", &format!("{PERIPHERALS}\ncomponents:\n"), 1),
+    );
+    write_text(
+        &package.join("multi.deployments.yaml"),
+        "autoware_system_design_format: 0.5.0\n\nbase: Multi.system\n\n\
+         ee_architectures: [Bench.ee_architecture]\n\ndeploy_list:\n  - name: bench\n",
+    );
+    let run = run_pipeline(&workspace, DEPLOYMENTS, tmp.root()).expect("pipeline run");
+
+    let architectures = artifacts_of(&run).ee_architectures;
+    assert_eq!(architectures.len(), 1);
+    let record = &architectures[0];
+    let devices = column(at(record, "wiring/devices"), "id");
+    assert_eq!(devices[..2], [Value::from("ecu_a"), Value::from("ecu_a.switch")]);
+    assert_eq!(at(record, "peripherals/0/hosts/0/path"), &j(r#"["c0", "c1"]"#));
+    assert_eq!(at(record, "time_sync/0/name"), &Value::from("ecus"));
+}
+
+/// The compute unit case with a peripheral of the talker, an architecture holding its device, and a table
+/// whose deploy `bench` names `deploy_architecture`.
+fn stage_with_peripheral(tmp: &TempDir, deploy_architecture: &str) -> PathBuf {
+    let workspace = stage_case("compute_units", tmp.root());
+    let package = workspace.join("units_pkg");
+    let system = package.join("Multi.system.yaml");
+    let text = std::fs::read_to_string(&system).expect("system file");
+    write_text(
+        &system,
+        &text.replacen(
+            "\ncomponents:\n",
+            "\nperipherals:\n  - name: lidar\n    node: /talker\n    parameters:\n      \
+             - {name: sensor_ip, value: address}\n\ncomponents:\n",
+            1,
+        ),
+    );
+    let architecture = TWO_DEVICES.replace(
+        "\nmain_environment:",
+        "  - name: lidar\n    role: sensor\n    interfaces:\n      \
+         - {name: eth, network: control, address: 10.0.1.9}\n\nmain_environment:",
+    ) + "  - {peripheral: lidar, device: lidar}\n";
+    write_text(&package.join("Bench.ee_architecture.yaml"), &architecture);
+    write_text(
+        &package.join("multi.deployments.yaml"),
+        &format!(
+            "autoware_system_design_format: 0.5.0\n\nbase: Multi.system\n\n\
+             ee_architectures: [Bench.ee_architecture]\n\ndeploy_list:\n  \
+             - name: bench\n    ee_architecture: {deploy_architecture}\n  - name: spare\n"
+        ),
+    );
+    workspace
+}
+
+#[test]
+fn test_deploy_takes_peripheral_arguments_from_its_architecture() {
+    let tmp = TempDir::new("deploy_takes_peripheral_arguments_from_its_architecture");
+    let workspace = stage_with_peripheral(&tmp, "Bench.ee_architecture");
+    let run = run_pipeline(&workspace, DEPLOYMENTS, tmp.root()).expect("pipeline run");
+
+    let artifacts = artifacts_of(&run);
+    let deploys = keyed(&Value::List(artifacts.deploy_variants.clone()), "name")
+        .into_iter()
+        .map(|(name, deploy)| (name, deploy.clone()))
+        .collect::<IndexMap<String, Value>>();
+    assert_eq!(at(&deploys["bench"], "ee_architecture"), &Value::from("Bench"));
+    assert_eq!(
+        at(&deploys["bench"], "arguments"),
+        &j(r#"[{"name": "lidar_sensor_ip", "value": "10.0.1.9"}]"#)
+    );
+    assert_eq!(at(&deploys["spare"], "arguments"), &j("[]"));
+    let structure = run.structure("default");
+    let children = at(&structure, "data/children");
+    let talker = keyed(children, "name")["talker"];
+    let parameters = at(talker, "parameters").items();
+    let sensor_ip = parameters
+        .iter()
+        .find(|parameter| at(parameter, "name").as_str() == Some("sensor_ip"))
+        .expect("parameter sensor_ip of the talker");
+    assert_eq!(sensor_ip.get("name"), Some(&Value::from("sensor_ip")));
+    assert_eq!(sensor_ip.get("value"), Some(&Value::from("$(var lidar_sensor_ip)")));
+}
+
+#[test]
+fn test_deploy_naming_an_unlisted_architecture_warns_and_binds_by_hand() {
+    let tmp = TempDir::new("deploy_naming_an_unlisted_architecture_warns_and_binds_by_hand");
+    let workspace = stage_with_peripheral(&tmp, "Ghost.ee_architecture");
+    let run = run_pipeline(&workspace, DEPLOYMENTS, tmp.root()).expect("pipeline run");
+    let messages = build_warnings(&run);
+    assert!(
+        messages
+            .iter()
+            .any(|message| message.contains("names E/E architecture 'Ghost'")),
+        "{messages:?}"
+    );
+    let deploys = artifacts_of(&run).deploy_variants;
+    let bench = deploys
+        .iter()
+        .find(|deploy| at(deploy, "name").as_str() == Some("bench"))
+        .expect("deploy bench");
+    assert!(bench.get("ee_architecture").is_none());
+    assert_eq!(at(bench, "arguments"), &j("[]"));
+}
+
+/// Python replaces the resolver by one raising `KeyError`; here the description itself is malformed, in a
+/// way both builders end with a `TypeError` of the same text.
+#[test]
+fn test_malformed_architecture_warns_and_is_left_out() {
+    let tmp = TempDir::new("malformed_architecture_warns_and_is_left_out");
+    let workspace = stage_with_deployment(&tmp, "[Bench.ee_architecture]");
+    let architecture = workspace.join("units_pkg").join("Bench.ee_architecture.yaml");
+    replace_in_file(
+        &architecture,
+        "\nmain_environment:",
+        "\nconnections: 5\n\nmain_environment:",
+    );
+    let run = run_pipeline(&workspace, DEPLOYMENTS, tmp.root()).expect("pipeline run");
+    let messages = build_warnings(&run);
+    let expected = "E/E architecture 'Bench' is left out of the build: malformed description \
+                    (TypeError: 'int' object is not iterable)";
+    assert!(messages.iter().any(|message| message == expected), "{messages:?}");
+    assert!(artifacts_of(&run).ee_architectures.is_empty());
 }

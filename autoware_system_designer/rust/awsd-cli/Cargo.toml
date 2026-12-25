@@ -20,3 +20,6 @@ awsd-export.workspace = true
 awsd-build.workspace = true
 awsd-generate.workspace = true
 indexmap.workspace = true
+
+[dev-dependencies]
+roxmltree.workspace = true

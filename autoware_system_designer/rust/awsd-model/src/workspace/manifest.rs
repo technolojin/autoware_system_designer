@@ -19,7 +19,7 @@ use awsd_base::{format_source, ospath, Error, Logger, Result, SourceLocation, Va
 use indexmap::IndexMap;
 
 use crate::model::fields::{self, PyError};
-use crate::parser::yaml_parser::{os_error_text, yaml_parser};
+use crate::parser::yaml_parser::{os_error_class, os_error_text, yaml_parser};
 
 static LOGGER: Logger = Logger::new("autoware_system_designer.workspace.manifest");
 
@@ -40,10 +40,10 @@ pub struct WorkspaceManifest {
 /// The path a manifest gives: a text, as the path functions take no other value.
 fn path_text(path: &Value) -> Result<&str> {
     path.as_str().ok_or_else(|| {
-        Error::unexpected(format!(
-            "expected str, bytes or os.PathLike object, not {}",
-            path.py_type_name()
-        ))
+        Error::unexpected_class(
+            "TypeError",
+            format!("expected str, bytes or os.PathLike object, not {}", path.py_type_name()),
+        )
     })
 }
 
@@ -72,10 +72,13 @@ pub fn read_workspace_root(manifest_dir: &str) -> Result<Option<String>> {
         // A number names an open file of the process, which is no directory of the workspace.
         Value::Int(_) | Value::Bool(_) => false,
         other => {
-            return Err(Error::unexpected(format!(
-                "stat: path should be string, bytes, os.PathLike or integer, not {}",
-                other.py_type_name()
-            )));
+            return Err(Error::unexpected_class(
+                "TypeError",
+                format!(
+                    "stat: path should be string, bytes, os.PathLike or integer, not {}",
+                    other.py_type_name()
+                ),
+            ));
         }
     };
     if !is_directory {
@@ -187,8 +190,8 @@ pub fn load_workspace_manifest(manifest_dir: &str) -> Result<WorkspaceManifest> 
         .unwrap_or(manifest_dir);
 
     let mut collected = Collected::default();
-    let entries =
-        ospath::sorted_listdir(manifest_dir).map_err(|error| Error::unexpected(os_error_text(&error, manifest_dir)))?;
+    let entries = ospath::sorted_listdir(manifest_dir)
+        .map_err(|error| Error::unexpected_class(os_error_class(&error), os_error_text(&error, manifest_dir)))?;
     for entry in entries {
         if !entry.ends_with(".yaml") {
             continue;

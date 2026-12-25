@@ -543,10 +543,10 @@ impl SystemVariantResolver {
                             mode_configs.insert(mode_name, mode_override.clone());
                         }
                         other => {
-                            return Err(Error::unexpected(format!(
-                                "'{}' object does not support item assignment",
-                                other.py_type_name()
-                            )));
+                            return Err(Error::unexpected_class(
+                                "TypeError",
+                                format!("'{}' object does not support item assignment", other.py_type_name()),
+                            ));
                         }
                     }
                 }
@@ -848,25 +848,29 @@ fn update_mapping(mapping: &mut Value, other: &Value) -> Result<()> {
                 let pair = match element {
                     Value::List(_) | Value::Str(_) | Value::Map(_) => fields::iterate(element)?,
                     _ => {
-                        return Err(Error::unexpected(format!(
-                            "cannot convert dictionary update sequence element #{index} to a sequence"
-                        )));
+                        return Err(Error::unexpected_class(
+                            "TypeError",
+                            format!("cannot convert dictionary update sequence element #{index} to a sequence"),
+                        ));
                     }
                 };
                 let [key, value] = &pair[..] else {
-                    return Err(Error::unexpected(format!(
-                        "dictionary update sequence element #{index} has length {}; 2 is required",
-                        pair.len()
-                    )));
+                    return Err(Error::unexpected_class(
+                        "ValueError",
+                        format!(
+                            "dictionary update sequence element #{index} has length {}; 2 is required",
+                            pair.len()
+                        ),
+                    ));
                 };
                 mapping.insert(hashable(key)?.clone(), value.clone());
             }
             Ok(())
         }
-        other => Err(Error::unexpected(format!(
-            "'{}' object is not iterable",
-            other.py_type_name()
-        ))),
+        other => Err(Error::unexpected_class(
+            "TypeError",
+            format!("'{}' object is not iterable", other.py_type_name()),
+        )),
     }
 }
 

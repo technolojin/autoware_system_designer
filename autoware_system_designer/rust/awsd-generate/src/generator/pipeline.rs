@@ -363,7 +363,7 @@ pub fn generate_subsystem_launch_file(artifacts: &BuildArtifacts) -> Result<Stri
     let (_, data, _) = match mode_payloads(artifacts, &structure_dir).next() {
         Some(mode) => mode?,
         // An export without a mode has nothing to launch.
-        None => return Err(Error::unexpected("")),
+        None => return Err(Error::unexpected_class("StopIteration", "")),
     };
     let file_path = ospath::pathlib_str(&subsystem.file_path.to_string_lossy());
     let package = match artifacts

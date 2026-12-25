@@ -662,7 +662,9 @@ fn environment() -> &'static Environment<'static> {
 /// The error of a failed rendering: what the engine says of it, without the place in the template.
 fn render_error(error: &TemplateError) -> Box<Error> {
     let message = match error.detail() {
-        Some("plain object is not iterable") => "'NoneType' object is not iterable".to_string(),
+        Some("plain object is not iterable") => {
+            return Error::unexpected_class("TypeError", "'NoneType' object is not iterable");
+        }
         Some(detail) => detail.to_string(),
         None => error.kind().to_string(),
     };
@@ -703,7 +705,9 @@ impl TemplateRenderer {
         let env = environment();
         if self.template_dirs.is_empty() {
             let template = env.get_template(template_name).map_err(|error| match error.kind() {
-                TemplateErrorKind::TemplateNotFound => Error::unexpected(template_name),
+                TemplateErrorKind::TemplateNotFound => {
+                    Error::unexpected_class("jinja2.exceptions.TemplateNotFound", template_name)
+                }
                 _ => render_error(&error),
             })?;
             return template.render(variables).map_err(|error| render_error(&error));
@@ -721,7 +725,10 @@ impl TemplateRenderer {
                 .map_err(|error| render_error(&error))?;
             return template.render(variables).map_err(|error| render_error(&error));
         }
-        Err(Error::unexpected(template_name))
+        Err(Error::unexpected_class(
+            "jinja2.exceptions.TemplateNotFound",
+            template_name,
+        ))
     }
 
     /// Render a template and write the text to `output_path`, replacing a file already there.
