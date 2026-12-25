@@ -16,6 +16,12 @@
 
 mod args;
 mod collect;
+mod generate_param_files;
+mod generate_robot_description;
+mod parameter_process;
+mod pyjson;
+mod python;
+mod system_designer_runner;
 
 use std::process::ExitCode;
 
@@ -31,6 +37,21 @@ const COMMANDS: &[Command] = &[
         name: "collect",
         about: "Collect the design manifests of the workspace a package is built in",
         run: collect::run,
+    },
+    Command {
+        name: "parameter",
+        about: "Write the parameter files of a package from the defaults of its JSON schemas",
+        run: parameter_process::run,
+    },
+    Command {
+        name: "param-files",
+        about: "Write the parameter files a generator script of a package computes",
+        run: generate_param_files::run,
+    },
+    Command {
+        name: "robot-description",
+        about: "Expand a xacro file into a robot_state_publisher parameter file",
+        run: generate_robot_description::run,
     },
 ];
 
