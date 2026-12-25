@@ -31,3 +31,9 @@ jobs:
         run: >-
           cargo test --locked --manifest-path autoware_system_designer/rust/Cargo.toml
           --package awsd-cli --test root_package
+
+      # The Python package keeps the format version, schema and semantic checks for the language server.
+      - name: Compare the design file checks of the Python package with awsd
+        run: |
+          pip install -r autoware_system_designer/requirements.txt
+          python3 tools/compare-design-checks.py

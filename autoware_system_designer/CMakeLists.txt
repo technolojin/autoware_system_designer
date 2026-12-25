@@ -7,7 +7,8 @@ find_package(ament_cmake REQUIRED)
 find_package(ament_cmake_python REQUIRED)
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
 
-# Install Python package
+# The Python package: parser, model and schema checks of design files, as the language server of the VS Code
+# extension reads them.
 ament_python_install_package(${PROJECT_NAME})
 
 # awsd, the builder: built by cargo for the machine the build runs on, with the crate versions Cargo.lock holds.
@@ -37,16 +38,18 @@ include(cmake/autoware_system_designer_generate_launcher.cmake)
 include(cmake/autoware_system_designer_generate_param_files.cmake)
 include(cmake/autoware_system_designer_parameter.cmake)
 
-# Install scripts to share directory
-install(
-  DIRECTORY script/
-  DESTINATION share/${PROJECT_NAME}/script
-  USE_SOURCE_PERMISSIONS
-)
-
 if(BUILD_TESTING)
   find_package(ament_cmake_pytest REQUIRED)
   ament_add_pytest_test(${PROJECT_NAME}_pytest test)
+
+  # The tests of awsd, with the cargo target directory of this build tree. They compile the debug profile first.
+  ament_add_test(${PROJECT_NAME}_cargo_test
+    COMMAND ${CARGO_EXECUTABLE} test --locked --workspace
+      --manifest-path ${CMAKE_CURRENT_SOURCE_DIR}/rust/Cargo.toml
+    ENV CARGO_TARGET_DIR=${AWSD_CARGO_TARGET_DIR}
+    TIMEOUT 3600
+    GENERATE_RESULT_FOR_RETURN_CODE_ZERO
+  )
 endif()
 
 ament_package(

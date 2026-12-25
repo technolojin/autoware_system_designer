@@ -17,9 +17,7 @@ import os
 import pytest
 
 from autoware_system_designer.common.exceptions import ValidationError
-from autoware_system_designer.common.export_layout import ExportLayout
 from autoware_system_designer.common.path_utils import export_path, validate_path_segment
-from autoware_system_designer.structure.json_io import iter_mode_data
 
 
 def test_identifier_like_segments_are_joined():
@@ -35,19 +33,6 @@ def test_segments_that_leave_or_hide_in_the_tree_are_rejected(segment):
         export_path("/out", "ok", segment)
 
 
-def test_mode_structure_is_read_from_inside_the_export_tree(tmp_path):
-    outside = tmp_path / "outside.json"
-    outside.write_text("{}")
-    with pytest.raises(ValidationError):
-        list(iter_mode_data(["../outside"], str(tmp_path / "structure")))
-
-
-def test_export_layout_validates_system_name():
-    assert ExportLayout("/out", "TypeAlpha").exports_dir.endswith(os.path.join("exports", "TypeAlpha"))
-    with pytest.raises(ValidationError):
-        ExportLayout("/out", "../escape")
-
-
 def test_runtime_reader_reads_the_version_the_designer_writes():
     import re
     from pathlib import Path
@@ -61,17 +46,3 @@ def test_runtime_reader_reads_the_version_the_designer_writes():
     if not reader.is_file():
         pytest.skip("the runtime package is not beside the designer")
     assert re.search(r'^SCHEMA_VERSION = "(.+)"$', reader.read_text(), re.M).group(1) == SCHEMA_VERSION
-
-
-def test_structure_of_another_major_version_is_refused(tmp_path):
-    import json
-
-    import pytest
-
-    from autoware_system_designer.common.exceptions import ValidationError
-    from autoware_system_designer.structure.json_io import load_system_structure
-
-    path = tmp_path / "default.json"
-    path.write_text(json.dumps({"schema_version": "1.7", "metadata": {}, "data": {}}))
-    with pytest.raises(ValidationError, match="1.7"):
-        load_system_structure(str(path))

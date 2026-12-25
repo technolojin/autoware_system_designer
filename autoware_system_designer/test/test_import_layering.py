@@ -14,8 +14,8 @@
 
 """Architectural layering of the package's top-level subpackages.
 
-Each subpackage may import only from the layers listed for it. Root-level
-modules (deploy.py) are pipeline orchestrators and may import anything.
+Each subpackage may import only from the layers listed for it. The package root
+(DESIGN_FORMAT_VERSION) is below every layer and imports none of them.
 """
 
 import ast
@@ -30,14 +30,6 @@ ALLOWED_IMPORTS = {
     "schema": {"common"},
     "model": {"common", "schema"},
     "parser": {"common", "schema", "model"},
-    "registry": {"common", "schema", "model", "parser"},
-    "subsystem": {"common", "schema", "model", "parser", "registry"},
-    "structure": {"common", "schema", "model", "parser", "subsystem"},
-    "workspace": {"common", "schema", "model", "parser", "registry", "subsystem"},
-    "builder": {"common", "schema", "model", "parser", "registry", "subsystem", "structure"},
-    "generator": {"common", "schema", "model", "parser", "subsystem", "structure"},
-    "linter": {"common", "schema", "model", "parser"},
-    "runtime": set(),
 }
 
 
@@ -65,17 +57,18 @@ def test_subpackage_layering():
         if "__pycache__" in rel.parts:
             continue
         if len(rel.parts) == 1:
-            continue  # root-level orchestrator modules may import anything
-        src = rel.parts[0]
-        allowed = ALLOWED_IMPORTS.get(src)
-        assert allowed is not None, f"unknown subpackage '{src}'; add it to ALLOWED_IMPORTS"
+            src, allowed = "<root>", set()  # the package root is layer 0
+        else:
+            src = rel.parts[0]
+            allowed = ALLOWED_IMPORTS.get(src)
+            assert allowed is not None, f"unknown subpackage '{src}'; add it to ALLOWED_IMPORTS"
         for module in _iter_internal_imports(py_file):
             parts = module.split(".")
             if len(parts) < 2 or parts[0] != PACKAGE:
                 continue  # package root (e.g. DESIGN_FORMAT_VERSION) is layer 0
             dst = parts[1]
             if dst not in ALLOWED_IMPORTS:
-                continue  # root-level module import (orchestrator)
-            if dst != src and dst not in allowed:
+                violations.append(f"{rel}: {src} -> {dst} ({module}), which is no subpackage")
+            elif dst != src and dst not in allowed:
                 violations.append(f"{rel}: {src} -> {dst} ({module})")
     assert not violations, "layering violations:\n" + "\n".join(violations)

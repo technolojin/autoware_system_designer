@@ -41,8 +41,7 @@ class LaunchState(str, Enum):
 class LaunchConfig:
     """Canonical launch configuration for a node instance.
 
-    Holds all launch-related fields; used by LaunchManager for launcher
-    generation and serialization.
+    Holds all launch-related fields, for launcher generation and serialization.
     """
 
     def __init__(

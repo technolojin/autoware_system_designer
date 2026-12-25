@@ -10,7 +10,7 @@ All main-format files (Nodes, Modules, Systems, Parameter Sets) start with the f
 
 A version is incremented only by a format change: a change of a root key of an entity type is a minor version, a change below a root key is a patch version (see `autoware_system_designer/autoware_system_designer/schema/README.md`).
 
-**Note**: The supported format version is defined in `autoware_system_designer/__init__.py` as `DESIGN_FORMAT_VERSION`.
+**Note**: The supported format version is `DESIGN_FORMAT_VERSION`, defined for `awsd` in `autoware_system_designer/rust/awsd-schema/src/format_version.rs` and for the Python package the language server reads in `autoware_system_designer/autoware_system_designer/__init__.py`.
 
 ## 3. File System Organization
 

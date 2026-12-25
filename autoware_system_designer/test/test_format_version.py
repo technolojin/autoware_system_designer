@@ -14,7 +14,6 @@
 
 import pytest
 
-from autoware_system_designer.linter import lint_files
 from autoware_system_designer.schema import format_version
 from autoware_system_designer.schema.format_version import check_format_version, parse_format_version
 
@@ -42,36 +41,3 @@ def test_newer_minor_or_patch_is_flagged(supported_0_4_1, declared, compatible, 
     result = check_format_version(declared)
 
     assert (result.compatible, result.newer) == (compatible, newer)
-
-
-def _node(tmp_path, version, extra=""):
-    path = tmp_path / "Probe.node.yaml"
-    path.write_text(
-        f"autoware_system_design_format: {version}\n"
-        "name: Probe.node\n"
-        "package:\n  name: probe_pkg\n  provider: dummy\n"
-        "launch:\n  executable: probe_node\n"
-        "subscribers: []\npublishers: []\nparam_files: []\nparam_values: []\nprocesses: []\n" + extra
-    )
-    return path
-
-
-def test_schema_errors_of_a_newer_file_carry_the_upgrade_hint(tmp_path, supported_0_4_1):
-    (result,) = lint_files([_node(tmp_path, "0.4.2", "unknown_field: 1\n")])
-
-    messages = [error["message"] for error in result.errors]
-    assert messages and all("upgrade autoware_system_designer" in message for message in messages)
-    assert any("newer than the supported" in warning["message"] for warning in result.warnings)
-
-
-def test_schema_errors_of_a_supported_file_carry_no_upgrade_hint(tmp_path, supported_0_4_1):
-    (result,) = lint_files([_node(tmp_path, "0.4.1", "unknown_field: 1\n")])
-
-    messages = [error["message"] for error in result.errors]
-    assert messages and not any("upgrade autoware_system_designer" in message for message in messages)
-
-
-def test_schema_of_a_v_prefixed_version_is_the_canonical_one(tmp_path, supported_0_4_1):
-    (result,) = lint_files([_node(tmp_path, "v0.4.1")])
-
-    assert result.errors == []

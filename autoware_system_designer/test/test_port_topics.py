@@ -15,7 +15,6 @@
 """Topic propagation across module interface ports."""
 
 import pytest
-from pipeline_harness import run_pipeline, stage_case
 
 from autoware_system_designer.common.exceptions import ValidationError
 from autoware_system_designer.model.links import Link
@@ -115,29 +114,6 @@ def test_interface_ports_hold_no_topic():
     assert module_out.topic is node_out.topic
 
 
-def _ports(value, found):
-    if isinstance(value, dict):
-        if "port_path" in value:
-            found.append(value)
-        for item in value.values():
-            _ports(item, found)
-    elif isinstance(value, list):
-        for item in value:
-            _ports(item, found)
-    return found
-
-
-def test_shared_external_input_is_one_port(tmp_path):
-    workspace = stage_case("module_pipeline", tmp_path)
-    run = run_pipeline(workspace, "pipeline_pkg/Chain.system.yaml", tmp_path)
-
-    topics = {}
-    for port in _ports(run.structure("default"), []):
-        assert port["topic"], f"{port['port_path']} has no topic"
-        topics.setdefault(port["unique_id"], set()).add(tuple(port["topic"]))
-    assert all(len(seen) == 1 for seen in topics.values())
-
-
 def test_port_takes_a_role_of_its_side():
     assert InPort("a", "p/msg/A").role == "subscriber"
     assert OutPort("a", "p/msg/A").role == "publisher"
@@ -161,21 +137,3 @@ def test_service_port_carries_no_event_and_the_default_remap_of_its_side(port_cl
     assert (port.event.type if port.event else None) == event_type
     assert port.remap_target == remap_target
     assert port_cls("a", "p/msg/A", ["n"], remap_target="~/b", role=role).remap_target == "~/b"
-
-
-def test_service_ports_of_a_build_have_no_event_and_a_process_cannot_name_them(tmp_path):
-    workspace = stage_case("module_services", tmp_path)
-    run = run_pipeline(workspace, "services_pkg/Hub.system.yaml", tmp_path)
-
-    def ports(instance):
-        yield from instance.get("in_ports", []) + instance.get("out_ports", [])
-        for child in instance.get("children", []):
-            yield from ports(child)
-
-    services = [port for port in ports(run.structure("default")["data"]) if port["role"] in ("server", "client")]
-    assert services and all("event" not in port for port in services)
-
-    consumer = workspace / "services_pkg" / "Consumer.node.yaml"
-    consumer.write_text(consumer.read_text().replace("          - on_input: status", "          - on_input: set_mode"))
-    with pytest.raises(Exception, match="Input event not found: set_mode"):
-        run_pipeline(workspace, "services_pkg/Hub.system.yaml", tmp_path / "second")

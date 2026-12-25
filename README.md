@@ -158,11 +158,11 @@ Node parameters resolved at build time are written to `exports/<name>/config/<no
 
 The export manifest (`exports/<name>/deployment.json`) records `kind: subsystem` and the launch-file interface: the launch file, its arguments, the interface ports with their topics and the system launches. The studio lists a subsystem beside the systems of its package. Its node diagram draws the interface ports on the subsystem box, labelled with their topics, and the Subsystems view lists the launch command, the arguments, the interface and the instance. The studio builds the package of a subsystem, launches it and replays a scope of it from a rosbag. A launch from the studio runs the subsystem alone under the designer runtime, as one unit named after it: the launch arguments take their defaults unless set in the launch drawer, the runtime starts the containers of the `external` node groups and runs each system launch in a process of its own, so what a system launch sets reaches no node of the subsystem. The two settings of the global parameter loader are carried over: its `use_sim_time` to every node and launch file that sets none, and the vehicle info of its `vehicle_model` argument. The structure the studio shows holds these containers and system launches, named with the default arguments. A replay binds the arguments and starts the external containers the same way.
 
-A subsystem can also be generated outside a package build:
+A subsystem can also be generated outside a package build, with `awsd` (see [The builder: awsd](#the-builder-awsd)):
 
 ```bash
 # Writes launch/sensing.launch.xml and exports/sensing/config/ into the package owning the subsystem file.
-python3 <autoware_system_designer>/script/generate_subsystem.py <pkg>/design/sensing.subsystem.yaml \
+awsd subsystem <pkg>/design/sensing.subsystem.yaml \
   [--output-root <dir>] [--package <name>] [--workspace-root <dir>] [--source-only] [--exports-dir <dir>]
 ```
 
@@ -270,17 +270,49 @@ A deployment build writes `exports/<system>/unit_packages.json`, the packages ea
 
 The packages to build for one unit are its `run` and `data` packages, the packages of its deploy and the deployment package, each with its dependencies (`colcon build --packages-up-to`).
 
-The file is derived from design files only, so it is available before any package is built:
+The file is derived from design files only, so it is available before any package of the system is built ([The builder: awsd](#the-builder-awsd) says how to run `awsd`):
 
 ```bash
-SCRIPTS=autoware_system_designer/script
 # design files of the workspace, mapped to source directories
-python3 $SCRIPTS/collect_system_design_manifests.py <deployment_package_dir> <manifest_dir> <unused_install_dir> \
+awsd collect <deployment_package_dir> <manifest_dir> <unused_install_dir> \
   --package-map-mode source --workspace-root <workspace>
 # system structure and unit_packages.json under <output_dir>/exports/<system>/
-python3 $SCRIPTS/deployment_process.py <deployment_file> <manifest_dir> <output_dir> [workspace.yaml] \
+awsd deploy <deployment_file> <manifest_dir> <output_dir> [workspace.yaml] \
   --package <deployment_package> --unit-packages-only
 ```
+
+## The builder: awsd
+
+`awsd` is the command-line program that reads the design files and writes what a build exports: launch files, parameter files, the system structure and the manifests. The CMake macros above run it, and so do the pre-commit hook and the GitHub action that lint design files. It is written in Rust; its sources are the Cargo workspace in `autoware_system_designer/rust`.
+
+- **Build**: the build of the package `autoware_system_designer` runs `cargo build --release --locked` and installs the binary to `lib/autoware_system_designer/awsd`. It needs `cargo` (rosdep key `cargo`). The cargo 1.75 that Ubuntu 24.04 packages is enough: `Cargo.lock` holds crate versions that build with it. cargo downloads the crates on the first build.
+- **Run**: `ros2 run autoware_system_designer awsd <command>` in a built workspace. Without a build, from the root of this repository: `cargo run --release --locked --manifest-path autoware_system_designer/rust/Cargo.toml --package awsd-cli -- <command>`.
+- **Help**: `awsd --help` lists the commands, `awsd <command> --help` the arguments of one.
+
+| Command             | What it does                                                                  |
+| ------------------- | ----------------------------------------------------------------------------- |
+| `collect`           | Collect the design manifests of the workspace a package is built in           |
+| `deploy`            | Build a deployments table, a system or a subsystem into its export tree       |
+| `subsystem`         | Write the launch file and the parameter files of a subsystem into its package |
+| `parameter`         | Write the parameter files of a package from the defaults of its JSON schemas  |
+| `param-files`       | Write the parameter files a generator script of a package computes            |
+| `node-launcher`     | Write the standalone launch file of each node design of a package             |
+| `robot-description` | Expand a xacro file into a `robot_state_publisher` parameter file             |
+| `selection`         | Report what the observer nodes of a built system subscribe, and why           |
+| `lint`              | Lint design files, or those below directories, against the design format      |
+| `lint-workspace`    | Lint the design files of a workspace by their resolved paths                  |
+
+The tests of `awsd` are those of the Cargo workspace:
+
+```bash
+cargo test --locked --workspace --manifest-path autoware_system_designer/rust/Cargo.toml
+# or, with the tests of the Python package
+colcon test --packages-select autoware_system_designer
+```
+
+The pipeline tests compare the exports of the fixture designs in `autoware_system_designer/test/fixtures` with the golden files in `autoware_system_designer/test/golden`. After an intended change of the output, `AWSD_UPDATE_GOLDEN=1 cargo test --locked --workspace --manifest-path autoware_system_designer/rust/Cargo.toml` rewrites the golden files.
+
+The Python package `autoware_system_designer` holds the parser, the model and the schema checks of design files for the language server of the VS Code extension (`tools/vscode-autoware-system-designer`); it builds nothing. `tools/compare-design-checks.py` runs its format version, schema and semantic checks and `awsd lint` over the same design files and fails when they report different issues.
 
 ## Use as an independent workspace
 

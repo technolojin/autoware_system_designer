@@ -355,7 +355,7 @@ def _format_version_semantics(config: Dict[str, Any]) -> Iterable[SchemaIssue]:
         )
     # newer is intentionally not emitted here; SchemaIssues are
     # treated as hard errors by validate_all().  The newer-version
-    # warning is handled at the config_registry and linter layers.
+    # warning is left to the callers that report warnings.
 
 
 # Port sections of a node or module by side; the ports of a side share one name space.

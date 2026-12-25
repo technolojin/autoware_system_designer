@@ -12,10 +12,10 @@ from resolution_service import ResolutionService
 from utils.entity_utils import child_refs, children_key
 from utils.source_map_utils import source_map_range
 
-from autoware_system_designer.builder.graph.link_manager import match_and_pair_wildcard_ports
 from autoware_system_designer.model.config import Config, ConfigType
 from autoware_system_designer.model.domain import PortDefinition
 from autoware_system_designer.model.links import Connection
+from autoware_system_designer.model.wildcards import match_and_pair_wildcard_ports
 
 logger = logging.getLogger(__name__)
 

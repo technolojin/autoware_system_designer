@@ -12,4 +12,4 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Design entity model - pure data types shared across parser, builder, and generators."""
+"""Design entity model - pure data types of the entities of design files and of what a build exports."""

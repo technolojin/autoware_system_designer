@@ -25,7 +25,6 @@ classifiers = [
 ]
 dependencies = [
     "PyYAML>=5.4.0",
-    "Jinja2>=3.0.0",
     "jsonschema>=4.0.0",
 ]
 
@@ -37,10 +36,6 @@ dev = [
     "flake8",
 ]
 
-[project.scripts]
-autoware-system-designer-lint = "autoware_system_designer.linter.run_lint:main"
-autoware-system-designer-selection = "autoware_system_designer.selection_report:main"
-
 [tool.setuptools.packages.find]
 where = ["."]
 include = ["autoware_system_designer*"]
@@ -49,6 +44,4 @@ include = ["autoware_system_designer*"]
 autoware_system_designer = [
     "schema/**/*.json",
     "config/*.yaml",
-    "generator/templates/**/*",
-    "generator/ros2_launcher/templates/**/*",
 ]

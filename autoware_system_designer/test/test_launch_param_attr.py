@@ -15,7 +15,6 @@
 import yaml
 
 from autoware_system_designer.common.parameter_types import to_launch_param_attr
-from autoware_system_designer.common.template_renderer import TemplateRenderer
 
 
 def test_null_like_strings_stay_strings():
@@ -61,8 +60,3 @@ def test_lists_roundtrip_through_yaml():
         attr = to_launch_param_attr(value)
         assert "\n" not in attr
         assert yaml.safe_load(attr) == value
-
-
-def test_template_filter_is_registered():
-    renderer = TemplateRenderer()
-    assert renderer.env.filters["launch_param_attr"] is to_launch_param_attr

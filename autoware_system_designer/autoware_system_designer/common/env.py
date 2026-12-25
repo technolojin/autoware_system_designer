@@ -16,7 +16,7 @@
 
 import os
 
-# Accepted set is mirrored by the stdlib-only script/system_designer_runner.py.
+# awsd accepts the same set.
 _TRUTHY_VALUES = {"1", "true", "on", "yes", "y"}
 
 

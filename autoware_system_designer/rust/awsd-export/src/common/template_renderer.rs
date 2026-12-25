@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Template rendering for the generators: the Jinja templates of the Python package, rendered as Jinja2 does.
+//! Template rendering for the generators: the Jinja templates of this crate (`templates/`), rendered as Jinja2 does.
 //!
 //! The templates are written for Jinja2 and read by `minijinja`. What the two engines do differently is closed
 //! here: a value prints as Python's `str()` prints it, markup is escaped as `markupsafe` escapes it, a mapping
@@ -40,34 +40,27 @@ use super::files;
 const TEMPLATES: [(&str, &str); 6] = [
     (
         "parameter_set.yaml.jinja2",
-        include_str!("../../../../autoware_system_designer/generator/templates/parameter_set.yaml.jinja2"),
+        include_str!("../../templates/parameter_set.yaml.jinja2"),
     ),
     (
         "compute_unit_launcher.xml.jinja2",
-        include_str!(
-            "../../../../autoware_system_designer/generator/ros2_launcher/templates/compute_unit_launcher.xml.jinja2"
-        ),
+        include_str!("../../templates/compute_unit_launcher.xml.jinja2"),
     ),
     (
         "deployment_variant_wrapper.launch.xml.jinja2",
-        include_str!(
-            "../../../../autoware_system_designer/generator/ros2_launcher/templates/\
-             deployment_variant_wrapper.launch.xml.jinja2"
-        ),
+        include_str!("../../templates/deployment_variant_wrapper.launch.xml.jinja2"),
     ),
     (
         "launch_nodes.xml.jinja2",
-        include_str!("../../../../autoware_system_designer/generator/ros2_launcher/templates/launch_nodes.xml.jinja2"),
+        include_str!("../../templates/launch_nodes.xml.jinja2"),
     ),
     (
         "node_launcher.xml.jinja2",
-        include_str!("../../../../autoware_system_designer/generator/ros2_launcher/templates/node_launcher.xml.jinja2"),
+        include_str!("../../templates/node_launcher.xml.jinja2"),
     ),
     (
         "subsystem_launcher.xml.jinja2",
-        include_str!(
-            "../../../../autoware_system_designer/generator/ros2_launcher/templates/subsystem_launcher.xml.jinja2"
-        ),
+        include_str!("../../templates/subsystem_launcher.xml.jinja2"),
     ),
 ];
 

@@ -22,7 +22,7 @@ mod common;
 use std::path::Path;
 use std::rc::Rc;
 
-use awsd_base::{ErrorKind, Result};
+use awsd_base::{format_source, ErrorKind, Result, SourceLocation};
 use awsd_model::model::config::Config;
 
 use common::front_end::FrontEnd;
@@ -233,13 +233,18 @@ fn test_variant_of_a_variant_is_an_error() {
     let (_, found) = component_node(&second, &tmp);
     let error = found.unwrap_err();
     assert_eq!(error.kind, ErrorKind::NodeConfiguration);
-    let variant_file = text(&second.join("var_pkg/Sensor_b.node.yaml"));
+    // The place is written as every source location is: relative to the workspace a path lies in, if it lies in one.
+    let source = format_source(Some(&SourceLocation {
+        file_path: Some(second.join("var_pkg/Sensor_b.node.yaml")),
+        yaml_path: Some("/base".to_string()),
+        line: Some(4),
+        column: Some(7),
+    }));
     assert_eq!(
         error.message,
         format!(
             "The base of Sensor_b.node is itself a variant: Sensor_a.node (base Sensor.node) at {}. An entity is \
-             overridden once; name the original definition as the base (source= {variant_file}:4:7  \
-             yaml_path=/base)",
+             overridden once; name the original definition as the base{source}",
             text(&second.join("base_pkg/Sensor_a.node.yaml"))
         )
     );

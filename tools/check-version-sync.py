@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
-# Checks that the version is identical across all three sources of truth:
+# Checks that the version is identical across all sources of truth:
 #   [1] autoware_system_designer/pyproject.toml   — Python package metadata
 #   [2] autoware_system_designer/package.xml      — ROS 2 package metadata
-#   [3] pyproject.toml (repo root)                — pre-commit linter wrapper
+#   [3] autoware_system_designer/rust/Cargo.toml  — [workspace.package], the crates of awsd
 #   [4] autoware_system_designer_runtime/package.xml
 #   [5] autoware_system_designer_runtime/setup.py
 #   [6] autoware_system_designer_meta/package.xml
 #   [7] autoware_system_designer_tracer/package.xml
 #   [8] autoware_system_designer_studio/package.xml
 #   [9] autoware_system_designer_studio/setup.py
+#   [10] Cargo.toml (repo root)                   — [package], awsd as the pre-commit hook builds it
 import re
 import sys
 import xml.etree.ElementTree as ET
@@ -20,16 +21,24 @@ inner_root = repo_root / "autoware_system_designer"
 errors = []
 
 
-def extract_toml_version(path: Path) -> str:
-    match = re.search(r'^version\s*=\s*"([^"]+)"', path.read_text(), re.MULTILINE)
-    if not match:
-        print(f"ERROR: version not found in {path.relative_to(repo_root)}")
-        sys.exit(1)
-    return match.group(1)
+def extract_toml_version(path: Path, table: str) -> str:
+    """Version stated in the given table of a TOML file."""
+    in_table = False
+    for line in path.read_text().splitlines():
+        header = re.match(r"^\s*\[([^\]]+)\]\s*(#.*)?$", line)
+        if header:
+            in_table = header.group(1).strip() == table
+            continue
+        match = re.match(r'^version\s*=\s*"([^"]+)"', line)
+        if in_table and match:
+            return match.group(1)
+    print(f"ERROR: version not found in [{table}] of {path.relative_to(repo_root)}")
+    sys.exit(1)
 
 
-inner_version = extract_toml_version(inner_root / "pyproject.toml")  # [1]
-wrapper_version = extract_toml_version(repo_root / "pyproject.toml")  # [3]
+inner_version = extract_toml_version(inner_root / "pyproject.toml", "project")  # [1]
+cargo_workspace_version = extract_toml_version(inner_root / "rust" / "Cargo.toml", "workspace.package")  # [3]
+cargo_root_version = extract_toml_version(repo_root / "Cargo.toml", "package")  # [10]
 
 
 def extract_xml_version(path: Path) -> str:
@@ -61,13 +70,14 @@ studio_setup_version = extract_setup_py_version(studio_root / "setup.py")  # [9]
 sources = [
     ("[1] autoware_system_designer/pyproject.toml         ", inner_version),
     ("[2] autoware_system_designer/package.xml            ", xml_version),
-    ("[3] pyproject.toml (wrapper)                        ", wrapper_version),
+    ("[3] autoware_system_designer/rust/Cargo.toml        ", cargo_workspace_version),
     ("[4] autoware_system_designer_runtime/package.xml    ", runtime_xml_version),
     ("[5] autoware_system_designer_runtime/setup.py       ", runtime_setup_version),
     ("[6] autoware_system_designer_meta/package.xml       ", meta_xml_version),
     ("[7] autoware_system_designer_tracer/package.xml     ", tracer_xml_version),
     ("[8] autoware_system_designer_studio/package.xml     ", studio_xml_version),
     ("[9] autoware_system_designer_studio/setup.py        ", studio_setup_version),
+    ("[10] Cargo.toml (repository root)                   ", cargo_root_version),
 ]
 
 versions = {v for _, v in sources}
