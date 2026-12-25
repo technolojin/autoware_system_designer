@@ -50,6 +50,9 @@ pub struct Error {
     pub source: Option<SourceLocation>,
     pub context: Vec<ContextFrame>,
     pub hints: Vec<String>,
+    /// Name of the builtin exception class an unexpected failure stands for (`TypeError`, `KeyError`); None for
+    /// a designer error and for a failure whose class is not known.
+    pub class: Option<&'static str>,
 }
 
 /// Errors are boxed: a result stays one word wide on the path that succeeds.
@@ -63,6 +66,7 @@ impl Error {
             source: None,
             context: Vec::new(),
             hints: Vec::new(),
+            class: None,
         })
     }
 
@@ -92,6 +96,28 @@ impl Error {
 
     pub fn unexpected(message: impl Into<String>) -> Box<Error> {
         Error::new(ErrorKind::Unexpected, message)
+    }
+
+    /// An unexpected failure standing for a builtin exception of the class `class`.
+    pub fn unexpected_class(class: &'static str, message: impl Into<String>) -> Box<Error> {
+        let mut error = Error::new(ErrorKind::Unexpected, message);
+        error.class = Some(class);
+        error
+    }
+
+    /// Name of the exception class the error stands for: the class of its kind, or the builtin class of an
+    /// unexpected failure (`Exception` when that is not known).
+    pub fn class_name(&self) -> &'static str {
+        match self.kind {
+            ErrorKind::SystemDesigner => "SystemDesignerError",
+            ErrorKind::NodeConfiguration => "NodeConfigurationError",
+            ErrorKind::ModuleConfiguration => "ModuleConfigurationError",
+            ErrorKind::ParameterConfiguration => "ParameterConfigurationError",
+            ErrorKind::Deployment => "DeploymentError",
+            ErrorKind::Validation => "ValidationError",
+            ErrorKind::FormatVersion => "FormatVersionError",
+            ErrorKind::Unexpected => self.class.unwrap_or("Exception"),
+        }
     }
 
     pub fn with_source(mut self: Box<Self>, source: SourceLocation) -> Box<Error> {

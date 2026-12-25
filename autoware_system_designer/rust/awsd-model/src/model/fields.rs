@@ -54,7 +54,7 @@ impl fmt::Display for PyError {
 /// A builtin exception no caller catches is an unexpected failure carrying its text.
 impl From<PyError> for Box<Error> {
     fn from(error: PyError) -> Self {
-        Error::unexpected(error.message)
+        Error::unexpected_class(error.class, error.message)
     }
 }
 

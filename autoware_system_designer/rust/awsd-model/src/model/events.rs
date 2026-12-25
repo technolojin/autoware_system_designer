@@ -108,7 +108,7 @@ impl From<PyError> for EventError {
 /// An event failure nothing catches is an unexpected failure carrying its text.
 impl From<EventError> for Box<Error> {
     fn from(error: EventError) -> Self {
-        Error::unexpected(error.message().to_string())
+        Error::unexpected_class(error.class(), error.message().to_string())
     }
 }
 

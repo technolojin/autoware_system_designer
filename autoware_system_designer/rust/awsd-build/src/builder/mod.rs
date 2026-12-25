@@ -15,4 +15,6 @@
 //! Builder of a deployment: parameters, compute units.
 
 pub mod compute_units;
+pub mod ee_architecture;
+pub mod modes;
 pub mod parameters;
