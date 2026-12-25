@@ -2,7 +2,11 @@
 // Chain view of a system: every event is a vertex, trigger relations are the
 // edges, and the chain of causes behind any event is traceable from it. Events
 // sit in the box of the node declaring them; that box is the only nesting the
-// drawing has, and one scale serves all of it.
+// drawing has, and one scale serves all of it. The components level is the
+// overview of a system: a vertex per component and a link per pair of them,
+// as wide as the trigger relations it stands for are many. A scope limits the
+// drawing to a piece of the system, a chain or a fragment, with the events
+// beside the piece drawn faint around it.
 
 (function () {
   const SVG_NS = ElkCanvas.SVG_NS;
@@ -29,6 +33,22 @@
     aspectRatio: 1.6,
   };
 
+  // The components level draws few vertices, each larger and further apart.
+  const OVERVIEW = {
+    ...VIEW,
+    rowH: 26,
+    glyphW: 16,
+    glyphH: 13,
+    fontSize: 12,
+    subSize: 9,
+    padX: 9,
+    gap: 6,
+    labelChars: 32,
+    nodeSpacing: 14,
+    layerSpacing: 56,
+    edgeSpacing: 6,
+  };
+
   // The node box around the events one node owns.
   const GROUP = {
     fontSize: 10,
@@ -51,6 +71,12 @@
   // stands for, and whether vertices sit in the box of the node owning them.
   // Transparent events fold into the edges running through them.
   const LEVELS = {
+    components: {
+      title: "components",
+      button: "components",
+      transparent: () => false,
+      vertexOf: (event, diagram) => diagram._componentIdOf(event.ownerId),
+    },
     nodes: {
       title: "nodes",
       button: "nodes",
@@ -89,6 +115,12 @@
 
   // Namespace depth a component box is cut at.
   const COMPONENT_DEPTH = 1;
+
+  // Scale the components level is fitted up to: its few vertices are drawn
+  // larger than the rows of the other levels.
+  const OVERVIEW_FIT_CAP = 2.4;
+  // Widest a link of the components level grows, in link widths.
+  const OVERVIEW_LINK_STEPS = 6;
 
   // Legend entries, in the order the chain reads.
   const LEGEND = [
@@ -135,7 +167,10 @@
       this.groupingReport = null;
 
       this.currentGraph = null;
-      this.level = "events";
+      this.level = LEVELS[options.level] ? options.level : "events";
+      // The piece the drawing is limited to, null for the whole system:
+      // `ids` the events of the piece, `context` the events beside it.
+      this.scope = options.scope || null;
       this.grouping = "node";
       this.colorBy = "owner";
       this.showUnlinked = false;
@@ -152,6 +187,11 @@
 
       // Settles once the first layout is drawn.
       this.ready = this.init();
+    }
+
+    // The metrics the level is drawn in.
+    get view() {
+      return this.level === "components" ? OVERVIEW : VIEW;
     }
 
     async init() {
@@ -171,7 +211,18 @@
     }
 
     _isVisible(eventId) {
+      if (this.scope)
+        return this.scope.ids.has(eventId) || this.scope.context.has(eventId);
       return this.showUnlinked || this.graph.activeIds.has(eventId);
+    }
+
+    // Draws `scope` at `level`, the whole system with no scope. The selection
+    // goes with the drawing it was made on.
+    async setScope(scope, level = this.level) {
+      this.scope = scope || null;
+      this.level = LEVELS[level] ? level : this.level;
+      this.clearHighlights();
+      await this.layoutAndRender();
     }
 
     // ── View model ──────────────────────────────────────────────────────────────
@@ -196,7 +247,7 @@
           this.foldedCount += 1;
           return;
         }
-        const vertexId = level.vertexOf(event);
+        const vertexId = level.vertexOf(event, this);
         this.vertexOf.set(id, vertexId);
         if (!this.vertices.has(vertexId)) {
           this.vertices.set(vertexId, { id: vertexId, eventIds: [] });
@@ -271,6 +322,15 @@
         this.viewEdgeById.set(edge.id, edge);
       });
 
+      // What a link stands for: the relations of the events it joins.
+      const relations = new Map();
+      this.viewEdgeOf.forEach((viewEdgeId) =>
+        relations.set(viewEdgeId, (relations.get(viewEdgeId) || 0) + 1),
+      );
+      this.viewEdges.forEach((edge) => {
+        edge.relations = relations.get(edge.id) || 1;
+      });
+
       this.vertices.forEach((vertex) => this._decorateVertex(vertex));
       this._assignGroups();
       this.vertices.forEach((vertex) => this._labelVertex(vertex));
@@ -338,7 +398,8 @@
 
       this.vertices.forEach((vertex) => {
         const key =
-          this.level === "nodes" && this.grouping === "node"
+          this.level === "components" ||
+          (this.level === "nodes" && this.grouping === "node")
             ? null
             : keyOf(this, vertex);
         vertex.groupKey = key;
@@ -365,6 +426,13 @@
     _componentOf(ownerId) {
       const path = this.graph.instances.get(ownerId)?.data.path || "";
       return `/${path.split("/").filter(Boolean).slice(0, COMPONENT_DEPTH).join("/")}`;
+    }
+
+    // The component of a node, by id: the top-level entity of the structure
+    // the node lies under.
+    _componentIdOf(ownerId) {
+      const component = this.graph.componentOf(ownerId);
+      return component ? String(component.unique_id) : ownerId;
     }
 
     // What a box is called and which instance lends it its color: the node
@@ -479,21 +547,31 @@
         edge.label = "";
         return;
       }
+      if (this.level === "components") {
+        edge.label = String(edge.relations);
+        return;
+      }
       const source = this.graph.events.get(edge.via[0] ?? edge.sourceEventId);
       const label = this._shortLabel(this._bareName(source.name));
       edge.label = label === this.vertices.get(edge.from).label ? "" : label;
     }
 
     _decorateVertex(vertex) {
-      if (this.level === "nodes") {
+      if (this.level === "components" || this.level === "nodes") {
         const instance = this.graph.instances.get(vertex.id)?.data || {};
+        const owners = new Set(
+          vertex.eventIds.map((id) => this.graph.events.get(id).ownerId),
+        );
         vertex.kind = "instance";
         vertex.type = null;
         vertex.ownerId = vertex.id;
         vertex.name = instance.name || vertex.id;
         vertex.detail = instance.path || "";
         vertex.frequency = null;
-        vertex.sub = this._rateSpan(vertex.eventIds);
+        vertex.sub =
+          owners.size > 1
+            ? `${owners.size} nodes`
+            : this._rateSpan(vertex.eventIds);
         vertex.clocked = vertex.eventIds.some((id) =>
           this.graph.clocksOf.has(id),
         );
@@ -513,6 +591,9 @@
         vertex.clocked = this.graph.clocksOf.has(event.id);
         vertex.mismatch = Boolean(this.graph.rateMismatch(event));
       }
+      // Beside the piece drawn, not of it.
+      vertex.outside =
+        !!this.scope && vertex.eventIds.every((id) => !this.scope.ids.has(id));
     }
 
     // A row carries the name of the node owning it unless the box around it
@@ -528,21 +609,22 @@
       } else {
         // Both names are cut on the left, so each keeps the end that tells the
         // two rows of one node apart.
-        const event = this._shortLabel(vertex.name, VIEW.eventChars);
+        const event = this._shortLabel(vertex.name, this.view.eventChars);
         vertex.label = `${this._shortLabel(
           owner.name,
-          Math.max(6, VIEW.labelChars - event.length - 1),
+          Math.max(6, this.view.labelChars - event.length - 1),
         )}/${event}`;
       }
       vertex.width = Math.round(
-        VIEW.padX * 2 +
-          VIEW.glyphW +
-          VIEW.gap +
-          this.measureTextWidth(vertex.label, VIEW.fontSize) +
+        this.view.padX * 2 +
+          this.view.glyphW +
+          this.view.gap +
+          this.measureTextWidth(vertex.label, this.view.fontSize) +
           (vertex.sub
-            ? VIEW.gap + this.measureTextWidth(vertex.sub, VIEW.subSize)
+            ? this.view.gap +
+              this.measureTextWidth(vertex.sub, this.view.subSize)
             : 0) +
-          (vertex.mismatch ? VIEW.gap + VIEW.markW : 0),
+          (vertex.mismatch ? this.view.gap + this.view.markW : 0),
       );
     }
 
@@ -576,7 +658,7 @@
     // A name too long to draw keeps its tail: the leading namespace is the part
     // its neighbours in the chain repeat. What is left of the budget is filled
     // with the segment before it, cut on the left.
-    _shortLabel(name, limit = VIEW.labelChars) {
+    _shortLabel(name, limit = this.view.labelChars) {
       if (name.length <= limit) return name;
       const budget = limit - 1;
       const segments = name.split("/");
@@ -606,13 +688,13 @@
         edgeW: "0.6",
         arrowW: "3.6",
         arrowH: "2.6",
-        fontSize: VIEW.fontSize,
-        nsSize: VIEW.subSize,
+        fontSize: this.view.fontSize,
+        nsSize: this.view.subSize,
       };
     }
 
     vertexNode(vertex) {
-      return { id: vertex.id, width: vertex.width, height: VIEW.rowH };
+      return { id: vertex.id, width: vertex.width, height: this.view.rowH };
     }
 
     // The weight reaches the layout as edge priority: node placement aligns the
@@ -643,32 +725,35 @@
     // ── Layout + render ─────────────────────────────────────────────────────────
 
     layoutOptions(compact) {
+      // The links of the components level are many between few vertices:
+      // routed as straight runs they take no slot of their own between the
+      // layers, and the placement that keeps them level is cheap.
+      const overview = this.level === "components";
       return {
         algorithm: "layered",
-        "org.eclipse.elk.direction": "RIGHT",
-        "org.eclipse.elk.edgeRouting": "ORTHOGONAL",
+        "org.eclipse.elk.direction": overview ? "DOWN" : "RIGHT",
+        "org.eclipse.elk.edgeRouting": overview ? "POLYLINE" : "ORTHOGONAL",
         // Every edge still runs left to right, so the horizontal axis reads as
         // causal order; the strategy picks the layer that keeps it shortest.
         "org.eclipse.elk.layered.layering.strategy": "NETWORK_SIMPLEX",
         // Compact placement minimizes the vertical run of the links, which
         // keeps a long chain level, and takes several times longer on a large
         // graph.
-        "org.eclipse.elk.layered.nodePlacement.strategy": compact
-          ? "NETWORK_SIMPLEX"
-          : "LINEAR_SEGMENTS",
-        "org.eclipse.elk.spacing.nodeNode": String(VIEW.nodeSpacing),
+        "org.eclipse.elk.layered.nodePlacement.strategy":
+          compact || overview ? "NETWORK_SIMPLEX" : "LINEAR_SEGMENTS",
+        "org.eclipse.elk.spacing.nodeNode": String(this.view.nodeSpacing),
         "org.eclipse.elk.layered.spacing.nodeNodeBetweenLayers": String(
-          VIEW.layerSpacing,
+          this.view.layerSpacing,
         ),
         // Clearance around an edge route is what holds rows apart, so it stays
         // near zero and the placed graph is compacted instead.
-        "org.eclipse.elk.spacing.edgeNode": String(VIEW.edgeSpacing),
+        "org.eclipse.elk.spacing.edgeNode": String(this.view.edgeSpacing),
         "org.eclipse.elk.layered.spacing.edgeNodeBetweenLayers": String(
-          VIEW.edgeSpacing,
+          this.view.edgeSpacing,
         ),
-        "org.eclipse.elk.spacing.edgeEdge": String(VIEW.edgeSpacing),
+        "org.eclipse.elk.spacing.edgeEdge": String(this.view.edgeSpacing),
         "org.eclipse.elk.layered.spacing.edgeEdgeBetweenLayers": String(
-          VIEW.edgeSpacing,
+          this.view.edgeSpacing,
         ),
         "org.eclipse.elk.layered.compaction.postCompaction.strategy": "LEFT",
         "org.eclipse.elk.layered.compaction.postCompaction.constraints":
@@ -677,9 +762,19 @@
         // Chains that never meet are packed to this shape instead of stacking
         // into one column.
         "org.eclipse.elk.separateConnectedComponents": "true",
-        "org.eclipse.elk.aspectRatio": String(VIEW.aspectRatio),
+        "org.eclipse.elk.aspectRatio": String(
+          overview ? this._viewAspect() : this.view.aspectRatio,
+        ),
         "org.eclipse.elk.spacing.componentComponent": "14",
       };
+    }
+
+    // Width over height of the view, which the components level packs the
+    // components no link joins to.
+    _viewAspect() {
+      const rect = this.container.getBoundingClientRect();
+      if (!rect.width || !rect.height) return this.view.aspectRatio;
+      return Math.min(3, Math.max(0.5, rect.width / rect.height));
     }
 
     // The layout turn of a call, as the signal that aborts once a newer call
@@ -697,7 +792,26 @@
 
     _fitView() {
       this.fitToScreen();
+      if (this.level === "components") this._enlargeFit();
       this.fitTransform = { ...this.transform };
+    }
+
+    // The fit of a drawing smaller than the view, past the scale the canvas
+    // stops at.
+    _enlargeFit() {
+      const bbox = this.graphBBox;
+      if (!bbox?.width || !bbox?.height || this.transform.k < 1) return;
+      const rect = this.container.getBoundingClientRect();
+      const k = Math.min(
+        (rect.width - 40) / bbox.width,
+        (rect.height - 40) / bbox.height,
+        OVERVIEW_FIT_CAP,
+      );
+      if (!(k > this.transform.k)) return;
+      this.transform.k = k;
+      this.transform.x = (rect.width - bbox.width * k) / 2 - bbox.x * k;
+      this.transform.y = (rect.height - bbox.height * k) / 2 - bbox.y * k;
+      this.updateTransform();
     }
 
     // A compact layout that takes long is preceded by a draft of it. A layout
@@ -995,7 +1109,7 @@
             width: 1,
             height: 1,
             x: side === "WEST" ? 0 : width,
-            y: (child.y || 0) + VIEW.rowH / 2,
+            y: (child.y || 0) + this.view.rowH / 2,
             properties: { "org.eclipse.elk.port.side": side },
           }),
         );
@@ -1020,6 +1134,14 @@
     render(graph) {
       const { layer } = this.createCanvas();
       this.container.classList.add("logic-diagram-container");
+      this.container.classList.toggle(
+        "logic-scope-fragment",
+        this.scope?.kind === "fragment",
+      );
+      this.container.classList.toggle(
+        "logic-level-components",
+        this.level === "components",
+      );
       this.selectedId = null;
       this.selectedVertexId = null;
       this.selectedOwnerId = null;
@@ -1140,6 +1262,7 @@
       g.setAttribute("transform", `translate(${origin.x},${origin.y})`);
       g.classList.add("logic-vertex");
       if (!vertex.clocked) g.classList.add("logic-unclocked");
+      if (vertex.outside) g.classList.add("logic-outside");
       if (this.graph.instances.get(vertex.ownerId)?.data.debug)
         g.classList.add("debug");
       g.style.cursor = "pointer";
@@ -1161,7 +1284,7 @@
       const glyph = this.buildVertexGlyph(vertex, style);
       glyph.setAttribute(
         "transform",
-        `translate(${VIEW.padX},${(node.height - VIEW.glyphH) / 2})`,
+        `translate(${this.view.padX},${(node.height - this.view.glyphH) / 2})`,
       );
       g.appendChild(glyph);
 
@@ -1172,12 +1295,15 @@
       );
 
       const label = document.createElementNS(SVG_NS, "text");
-      label.setAttribute("x", VIEW.padX + VIEW.glyphW + VIEW.gap);
+      label.setAttribute(
+        "x",
+        this.view.padX + this.view.glyphW + this.view.gap,
+      );
       label.setAttribute("y", node.height / 2);
       label.setAttribute("dominant-baseline", "central");
       label.textContent = vertex.label;
       label.classList.add("logic-vertex-label");
-      label.style.fontSize = `${VIEW.fontSize}px`;
+      label.style.fontSize = `${this.view.fontSize}px`;
       label.style.fill = textColor;
       g.appendChild(label);
 
@@ -1186,25 +1312,25 @@
         sub.setAttribute(
           "x",
           node.width -
-            VIEW.padX -
-            (vertex.mismatch ? VIEW.markW + VIEW.gap : 0),
+            this.view.padX -
+            (vertex.mismatch ? this.view.markW + this.view.gap : 0),
         );
         sub.setAttribute("y", node.height / 2);
         sub.setAttribute("text-anchor", "end");
         sub.setAttribute("dominant-baseline", "central");
         sub.textContent = vertex.sub;
         sub.classList.add("logic-vertex-sub");
-        sub.style.fontSize = `${VIEW.subSize}px`;
+        sub.style.fontSize = `${this.view.subSize}px`;
         g.appendChild(sub);
       }
 
       if (vertex.mismatch) {
         const mark = document.createElementNS(SVG_NS, "polygon");
-        const x = node.width - VIEW.padX - VIEW.markW;
-        const y = (node.height - VIEW.markW) / 2;
+        const x = node.width - this.view.padX - this.view.markW;
+        const y = (node.height - this.view.markW) / 2;
         mark.setAttribute(
           "points",
-          `${x},${y + VIEW.markW} ${x + VIEW.markW},${y + VIEW.markW} ${x + VIEW.markW / 2},${y}`,
+          `${x},${y + this.view.markW} ${x + this.view.markW},${y + this.view.markW} ${x + this.view.markW / 2},${y}`,
         );
         mark.classList.add("logic-rate-mismatch");
         g.appendChild(mark);
@@ -1243,8 +1369,8 @@
       ) {
         const shape = this.buildTypeShape(
           vertex.type,
-          VIEW.glyphW,
-          VIEW.glyphH,
+          this.view.glyphW,
+          this.view.glyphH,
           style,
         );
         shape.classList.add("logic-process");
@@ -1253,7 +1379,11 @@
         }
         return shape;
       }
-      return this.buildPortGlyph(vertex.kind, VIEW.glyphW, VIEW.glyphH);
+      return this.buildPortGlyph(
+        vertex.kind,
+        this.view.glyphW,
+        this.view.glyphH,
+      );
     }
 
     buildEdgePath(laidEdge, origin = { x: 0, y: 0 }) {
@@ -1277,9 +1407,10 @@
       const path = document.createElementNS(SVG_NS, "path");
       path.setAttribute("id", laidEdge.id);
       path.setAttribute("d", d);
-      path.setAttribute("stroke-width", style.edgeW);
+      path.setAttribute("stroke-width", this._edgeWidth(edge, style));
       path.setAttribute("marker-end", "url(#arrowhead-step-0)");
       path.classList.add("edge-path", "logic-edge");
+      if (from.outside || to.outside) path.classList.add("logic-outside");
       path.classList.add(
         crossesInstance ? "logic-edge-link" : "logic-edge-trigger",
       );
@@ -1304,6 +1435,14 @@
       };
 
       return path;
+    }
+
+    // A link of the components level is as wide as its relations are many,
+    // on a logarithmic scale.
+    _edgeWidth(edge, style) {
+      if (this.level !== "components") return style.edgeW;
+      const steps = Math.min(OVERVIEW_LINK_STEPS, Math.log2(edge.relations));
+      return String(parseFloat(style.edgeW) * (1 + steps));
     }
 
     updateTheme() {
@@ -1384,6 +1523,7 @@
         "Event",
         this.instanceOf(event.ownerId),
       );
+      this.options.onTrace?.([eventId]);
     }
 
     // A vertex standing for a whole instance traces the chains all of its events
@@ -1447,6 +1587,7 @@
         "Node",
         entity,
       );
+      this.options.onTrace?.(eventIds);
     }
 
     describeVertex(vertex) {
@@ -1484,6 +1625,8 @@
       const head = `${this.vertices.get(edge.from).name} → ${this.vertices.get(edge.to).name}`;
       if (edge.read)
         return `${head}\nqueue read: taken on the reader's own trigger`;
+      if (this.level === "components")
+        return `${head}\n${edge.relations} trigger relation${edge.relations > 1 ? "s" : ""}`;
       if (!edge.via.length) return head;
       return `${head}\n${edge.via.map((id) => this.graph.events.get(id).name).join("\n")}`;
     }
@@ -1567,6 +1710,7 @@
     // The selection is its highlights.
     clearSelection() {
       this.clearHighlights();
+      this.options.onTrace?.(null);
     }
 
     clearHighlights() {
@@ -1652,7 +1796,7 @@
       text.setAttribute("text-anchor", "middle");
       text.textContent = edge.label;
       text.classList.add("logic-edge-label");
-      text.style.fontSize = `${VIEW.subSize}px`;
+      text.style.fontSize = `${this.view.subSize}px`;
       text.style.fill = color;
       this.edgeLabelLayer.appendChild(text);
     }
@@ -1756,6 +1900,17 @@
         String(owner.unique_id) === String(id) ||
         (instance.entity_type === "module" &&
           (owner.path === instance.path || owner.path?.startsWith(prefix)));
+      // A component stands for everything under it: the entity is traced by
+      // its own events, on the components holding them.
+      if (this.level === "components") {
+        const owned = [...this.vertexOf.keys()].filter((eventId) =>
+          under(this.instanceOf(this.graph.events.get(eventId).ownerId) || {}),
+        );
+        if (!owned.length) return null;
+        this._traceOwned(null, owned, instance);
+        this.selectedEntityId = String(id);
+        return this.vertexOf.get(owned[0]);
+      }
       const vertexIds = [...this.vertices.values()]
         .filter((vertex) => under(this.instanceOf(vertex.ownerId) || {}))
         .map((vertex) => vertex.id);
@@ -1970,16 +2125,18 @@
         ),
       );
 
-      bar.appendChild(
-        toggle(
-          "events with no trigger relation",
-          this.showUnlinked,
-          async (checked) => {
-            this.showUnlinked = checked;
-            await this.layoutAndRender();
-          },
-        ),
-      );
+      if (!this.scope) {
+        bar.appendChild(
+          toggle(
+            "events with no trigger relation",
+            this.showUnlinked,
+            async (checked) => {
+              this.showUnlinked = checked;
+              await this.layoutAndRender();
+            },
+          ),
+        );
+      }
 
       bar.appendChild(
         toggle(
@@ -1994,7 +2151,8 @@
         ),
       );
 
-      bar.appendChild(this.buildRootPicker());
+      if (this.options.rootPicker !== false)
+        bar.appendChild(this.buildRootPicker());
       bar.appendChild(this.buildCounters());
       bar.appendChild(this.buildLegend());
       this.mountControls(bar);
@@ -2088,7 +2246,7 @@
         svg.setAttribute("viewBox", "0 0 26 14");
         const glyph =
           shape === "port"
-            ? this.buildPortGlyph("input", VIEW.glyphW, VIEW.glyphH)
+            ? this.buildPortGlyph("input", this.view.glyphW, this.view.glyphH)
             : this.buildTypeShape(
                 { clock: "periodic", and: "and", or: "or", queue: "queue" }[
                   shape

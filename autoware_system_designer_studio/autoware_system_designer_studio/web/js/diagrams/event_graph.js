@@ -15,7 +15,7 @@
 
     constructor() {
       this.events = new Map(); // eventId → event record
-      this.instances = new Map(); // instanceId → { data, depth }
+      this.instances = new Map(); // instanceId → { data, depth, topId }
       this.instanceByPath = new Map(); // instance path → instance
       this.succ = new Map(); // eventId → [eventId] it triggers
       this.pred = new Map(); // eventId → [eventId] triggering it
@@ -79,11 +79,14 @@
         });
       };
 
-      const visit = (instance, depth) => {
+      const visit = (instance, depth, topId) => {
         if (!instance?.unique_id) return;
+        // The component of an instance: its ancestor right under the root.
+        const top = depth === 1 ? String(instance.unique_id) : topId;
         this.instances.set(String(instance.unique_id), {
           data: instance,
           depth,
+          topId: top,
         });
         if (instance.path) this.instanceByPath.set(instance.path, instance);
         (instance.in_ports || []).forEach((port) =>
@@ -100,9 +103,11 @@
             null,
           ),
         );
-        (instance.children || []).forEach((child) => visit(child, depth + 1));
+        (instance.children || []).forEach((child) =>
+          visit(child, depth + 1, top),
+        );
       };
-      visit(root, 0);
+      visit(root, 0, null);
 
       // trigger_ids and action_ids are the same relation read from either end.
       const link = (fromId, toId) => {
@@ -230,6 +235,13 @@
     // The names of events, joined for a label; an unknown id stands for itself.
     eventNames(ids) {
       return ids.map((id) => this.events.get(id)?.name || id).join(", ");
+    }
+
+    // The component an instance lies in: the top-level entity of the structure
+    // it sits under, the instance itself when it is one, null for the root.
+    componentOf(instanceId) {
+      const topId = this.instances.get(String(instanceId))?.topId;
+      return topId ? this.instances.get(topId).data : null;
     }
 
     ownerOf(eventId) {

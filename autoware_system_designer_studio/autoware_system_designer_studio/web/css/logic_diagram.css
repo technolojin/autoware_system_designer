@@ -36,6 +36,20 @@
   opacity: 0.45;
 }
 
+/* A fragment drawn alone is unclocked throughout: its events are not faded. */
+.logic-scope-fragment .logic-unclocked:not(.logic-outside) {
+  opacity: 1;
+}
+
+/* Beside the piece the drawing is limited to, not of it. */
+.logic-outside {
+  opacity: 0.45;
+}
+
+.logic-outside .logic-vertex-body {
+  stroke-dasharray: 2 2;
+}
+
 .logic-vertex-body {
   transition: stroke 0.1s;
 }
@@ -197,4 +211,15 @@ svg.lod-rate .logic-vertex-sub {
 .debug-level-off .logic-vertex.debug,
 .debug-level-off .logic-edge.debug {
   opacity: 0.2;
+}
+
+/* The links of the components level overlap where they bundle. */
+.logic-level-components .logic-edge:not(.logic-highlighted) {
+  opacity: 0.5;
+}
+
+/* Its vertices are few and drawn large: their labels show at every scale. */
+.logic-level-components .logic-vertex-label,
+.logic-level-components .logic-vertex-sub {
+  display: block;
 }

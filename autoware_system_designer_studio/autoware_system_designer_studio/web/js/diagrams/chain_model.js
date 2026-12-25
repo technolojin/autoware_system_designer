@@ -9,9 +9,6 @@
 // Free of the DOM, so the same module runs under node for the unit tests.
 
 (function () {
-  // Namespace depth a component is cut at.
-  const COMPONENT_DEPTH = 1;
-
   // What a finding says, by kind.
   const FINDINGS = {
     unclocked: "no clock reaches these events",
@@ -19,15 +16,6 @@
     unpaced: "an and gate that waits for a trigger no clock reaches",
     untyped: "a process whose trigger type is not declared",
   };
-
-  // The component a path lies in: its leading namespace.
-  function componentOf(path, depth = COMPONENT_DEPTH) {
-    return `/${String(path || "")
-      .split("/")
-      .filter(Boolean)
-      .slice(0, depth)
-      .join("/")}`;
-  }
 
   // The longest namespace every path lies in, "/" when they share none.
   function commonPath(paths) {
@@ -45,7 +33,6 @@
 
   class ChainModel {
     static FINDINGS = FINDINGS;
-    static componentOf = componentOf;
 
     // The title of the chain of `sourceIds`: its source's path and event, or
     // for peer sources the paths folded into one, the segments they differ in
@@ -241,7 +228,7 @@
         });
       });
       piece.components = [
-        ...new Set([...paths].map((path) => componentOf(path))),
+        ...new Set([...piece.ownerIds].map((id) => this._componentOf(id))),
       ].sort();
       piece.endIds = [...piece.eventIds].filter((id) =>
         graph.chainEndIds.has(id),
@@ -252,8 +239,8 @@
           piece.sourceIds.map((id) => graph.events.get(id).ownerId),
         );
         piece.trivial = [...piece.ownerIds].every((id) => home.has(id));
-        piece.component = componentOf(
-          graph.ownerOf(piece.sourceIds[0])?.path || "",
+        piece.component = this._componentOf(
+          graph.events.get(piece.sourceIds[0]).ownerId,
         );
       } else {
         // Named by what its events share: the event itself, their node,
@@ -264,7 +251,9 @@
         if (ordered.length === 1) piece.title = this._eventKey(ordered[0]);
         else if (owners.length === 1 || within !== "/") piece.title = within;
         else piece.title = `${owners[0]} +${owners.length - 1}`;
-        piece.component = componentOf(within === "/" ? owners[0] : within);
+        piece.component = this._componentOf(
+          graph.events.get(ordered[0]).ownerId,
+        );
         piece.findings.push({ kind: "unclocked", eventId: ordered[0] });
       }
 
@@ -280,6 +269,16 @@
           piece.findings.push({ kind: "untyped", eventId: id });
         }
       });
+    }
+
+    // The path of the component a node lies in, its own where it lies in none.
+    _componentOf(ownerId) {
+      const { graph } = this;
+      return (
+        graph.componentOf(ownerId)?.path ||
+        graph.instances.get(ownerId)?.data.path ||
+        "/"
+      );
     }
 
     // An and gate fires once every trigger has arrived, so one no clock

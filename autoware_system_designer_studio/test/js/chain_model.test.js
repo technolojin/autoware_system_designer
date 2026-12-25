@@ -143,8 +143,14 @@ test("a chain holds what its clocks reach and its context what lies beside", () 
     "fusion.in.fix",
     "planner.in.map",
   ]);
-  assert.deepEqual(lidar.components, ["/loc", "/perc", "/plan", "/sense"]);
-  assert.equal(lidar.component, "/sense");
+  // The fixture's nodes sit right under the root, each its own component.
+  assert.deepEqual(lidar.components, [
+    "/loc/fusion",
+    "/perc/filter",
+    "/plan/planner",
+    "/sense/lidar",
+  ]);
+  assert.equal(lidar.component, "/sense/lidar");
   assert.deepEqual(lidar.endIds.sort(), [
     "fusion.out.pose",
     "planner.out.path",
