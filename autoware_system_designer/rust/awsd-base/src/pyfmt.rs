@@ -94,11 +94,14 @@ fn tie_to_even(x: f64, digits: &str, exponent: i32) -> Option<String> {
     }
     let below = &exact[..digits.len()];
     let last = below.as_bytes()[below.len() - 1];
-    match last {
-        b'9' => None,
-        last if (last - b'0') % 2 == 0 => Some(below.to_string()),
-        last => Some(format!("{}{}", &below[..below.len() - 1], (last + 1) as char)),
-    }
+    let even = match last {
+        b'9' => return None,
+        last if (last - b'0') % 2 == 0 => below.to_string(),
+        last => format!("{}{}", &below[..below.len() - 1], (last + 1) as char),
+    };
+    // Below a power of two the floats lie twice as close, so the text below it may read back as another float.
+    let reads_back = format!("{}.{}e{exponent}", &even[..1], &even[1..]).parse() == Ok(x);
+    reads_back.then_some(even)
 }
 
 /// True for a character `repr` writes as an escape though it is no control character below U+0080.
@@ -309,6 +312,8 @@ mod tests {
             (562949953421312.0 + 0.25, "562949953421312.2"),
             (140737488355328.0 + 0.125, "140737488355328.12"),
             (140737488355328.0 + 0.375, "140737488355328.38"),
+            // Halfway too, but the even text below this power of two reads back as the float before it.
+            (1.0 / 16_777_216.0, "5.960464477539063e-08"),
         ] {
             assert_eq!(float_repr(value), text);
         }
