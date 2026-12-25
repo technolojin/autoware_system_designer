@@ -28,11 +28,11 @@ use indexmap::{IndexMap, IndexSet};
 use regex::{Captures, Regex};
 
 use super::param_file::{flatten_parameters, node_parameter_sections};
-use super::pyexpr::ast::{BinOperator, BoolOperator, CmpOperator, Constant, Expr, ExprKind, UnaryOperator};
+use super::pyexpr::ast::{BinOperator, BoolOperator, Constant, Expr, ExprKind, UnaryOperator};
 use super::pyexpr::bigint::BigInt;
 use super::pyexpr::builtins::{self, Callable, Kwargs};
 use super::pyexpr::mathmodule::{self, MathFunction};
-use super::pyexpr::object::{self, bytes_repr, PyValue};
+use super::pyexpr::object::{self, PyValue};
 use super::pyexpr::parser::parse_expression;
 use super::pyexpr::{PyException, PyResult};
 
@@ -50,9 +50,11 @@ const RECURSION_LIMIT: usize = 1000;
 const FRAMES_ABOVE: usize = 2;
 /// Nodes the conversion of a syntax tree to Python objects nests before it gives up.
 const AST_DEPTH_LIMIT: u32 = 9997;
-/// Stack of the thread an expression is read and evaluated on. The reader nests up to 6000 rules, which take
-/// under 16 MiB in an unoptimized build and under 4 MiB in an optimized one.
-const EVALUATION_STACK_BYTES: usize = 1 << 27;
+/// Stack of the thread an expression is read and evaluated on. The reader nests a group of calls for each
+/// open bracket, up to 200, and the evaluator a call for each node down to the recursion limit: together
+/// under 7 MiB in an unoptimized build and under 1 MiB in an optimized one, which the thread of the caller
+/// may not have.
+const EVALUATION_STACK_BYTES: usize = 1 << 24;
 
 /// The failure of a Python function called with `depth` frames below it, when the interpreter has no frame
 /// left for it.
@@ -202,9 +204,9 @@ fn safe_eval_scope(name: &str) -> Option<PyValue> {
 ///
 /// The expression is interpreted from its syntax tree: literals, the scope names, the allowed members of
 /// `math`, operators, comparisons, conditionals and calls of scope functions. Any other construct, and any
-/// value beyond `MAX_EVAL_INT_BITS` or `MAX_EVAL_SEQUENCE_LENGTH`, is a `ValueError`. The error is the
-/// exception Python raises: a `SyntaxError` for a text that is no expression, the error of an operator or of
-/// a function otherwise.
+/// value beyond `MAX_EVAL_INT_BITS` or `MAX_EVAL_SEQUENCE_LENGTH`, is a `ValueError`; a construct outside
+/// the subset is one wherever it is written, also where Python would not evaluate it. A text that is no
+/// expression is a `SyntaxError`, and an operator or a function fails with the exception Python raises.
 pub fn evaluate_safe_expression(expression: &str) -> std::result::Result<PyValue, PyException> {
     let source = strip(expression);
     let work = || {
@@ -217,7 +219,7 @@ pub fn evaluate_safe_expression(expression: &str) -> std::result::Result<PyValue
         }
         evaluate_node(&tree, 1)
     };
-    // The rules of the reader nest as deep as the expression does: they run on a stack of their own.
+    // The reader and the evaluator nest as deep as the expression does: they run on a stack of their own.
     std::thread::scope(|scope| {
         std::thread::Builder::new()
             .stack_size(EVALUATION_STACK_BYTES)
@@ -238,15 +240,6 @@ fn evaluate_node(node: &Expr, depth: usize) -> PyResult<PyValue> {
             Constant::Int(value) => Ok(PyValue::Int(value.clone())),
             Constant::Float(value) => Ok(PyValue::float(*value)),
             Constant::Str(value) => Ok(PyValue::str(value)),
-            Constant::Ellipsis => Err(PyException::value_error("unsupported constant: Ellipsis")),
-            Constant::Complex(imag) => Err(PyException::value_error(format!(
-                "unsupported constant: {}",
-                PyValue::Complex(0.0, *imag).repr()?
-            ))),
-            Constant::Bytes(bytes) => Err(PyException::value_error(format!(
-                "unsupported constant: {}",
-                bytes_repr(bytes)
-            ))),
         },
         ExprKind::Name(id) => {
             safe_eval_scope(id).ok_or_else(|| PyException::value_error(format!("unknown name: {id}")))
@@ -261,18 +254,7 @@ fn evaluate_node(node: &Expr, depth: usize) -> PyResult<PyValue> {
                 "attribute access is limited to SAFE_MATH_NAMES under math",
             ))
         }
-        ExprKind::BinOp { left, op, right }
-            if matches!(
-                op,
-                BinOperator::Add
-                    | BinOperator::Sub
-                    | BinOperator::Mult
-                    | BinOperator::Div
-                    | BinOperator::FloorDiv
-                    | BinOperator::Mod
-                    | BinOperator::Pow
-            ) =>
-        {
+        ExprKind::BinOp { left, op, right } => {
             let left = evaluate_node(left, depth + 1)?;
             let right = evaluate_node(right, depth + 1)?;
             let result = match op {
@@ -295,12 +277,12 @@ fn evaluate_node(node: &Expr, depth: usize) -> PyResult<PyValue> {
             enter_frame(depth + 1)?;
             checked(result)
         }
-        ExprKind::UnaryOp { op, operand } if *op != UnaryOperator::Invert => {
+        ExprKind::UnaryOp { op, operand } => {
             let operand = evaluate_node(operand, depth + 1)?;
             match op {
                 UnaryOperator::UAdd => object::positive(&operand),
                 UnaryOperator::USub => object::negative(&operand),
-                _ => Ok(PyValue::Bool(!operand.truthy())),
+                UnaryOperator::Not => Ok(PyValue::Bool(!operand.truthy())),
             }
         }
         ExprKind::BoolOp { op, values } => {
@@ -316,15 +298,6 @@ fn evaluate_node(node: &Expr, depth: usize) -> PyResult<PyValue> {
         ExprKind::Compare { left, ops, comparators } => {
             let mut left = evaluate_node(left, depth + 1)?;
             for (op, comparator) in ops.iter().zip(comparators) {
-                if matches!(
-                    op,
-                    CmpOperator::Is | CmpOperator::IsNot | CmpOperator::In | CmpOperator::NotIn
-                ) {
-                    return Err(PyException::value_error(format!(
-                        "unsupported comparison: {}",
-                        op.name()
-                    )));
-                }
                 let right = evaluate_node(comparator, depth + 1)?;
                 if !object::rich_compare(*op, &left, &right)? {
                     return Ok(PyValue::Bool(false));
@@ -365,13 +338,10 @@ fn evaluate_node(node: &Expr, depth: usize) -> PyResult<PyValue> {
                 values.push(evaluate_node(arg, depth + 1)?);
             }
             enter_frame(depth + 1)?;
-            if keywords.iter().any(|keyword| keyword.arg.is_none()) {
-                return Err(PyException::value_error("keyword unpacking is not supported"));
-            }
             let mut kwargs = Kwargs::new();
             for keyword in keywords {
                 let value = evaluate_node(&keyword.value, depth + 1)?;
-                kwargs.insert(keyword.arg.clone().unwrap_or_default(), value);
+                kwargs.insert(keyword.arg.clone(), value);
             }
             let result = match func {
                 PyValue::Function(Callable::CheckedPow) => call_checked_pow_at(&values, &kwargs, depth + 1)?,
@@ -379,10 +349,8 @@ fn evaluate_node(node: &Expr, depth: usize) -> PyResult<PyValue> {
             };
             checked(result)
         }
-        other => Err(PyException::value_error(format!(
-            "unsupported expression element: {}",
-            other.class_name()
-        ))),
+        // A call of anything but a name or an attribute.
+        ExprKind::Call { .. } => Err(PyException::value_error("unsupported expression element: Call")),
     }
 }
 

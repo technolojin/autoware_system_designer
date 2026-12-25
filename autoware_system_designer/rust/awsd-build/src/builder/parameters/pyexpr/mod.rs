@@ -12,8 +12,14 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Python expressions as `$(eval ...)` reads them: the parser of `ast.parse` and the values, operators and
-//! functions of the interpreter that the expression evaluator of the parameter resolver reaches.
+//! The expressions of `$(eval ...)`: a parser of the subset of Python expressions the evaluator of the
+//! parameter resolver accepts, and the values, operators and functions of the Python interpreter that such an
+//! expression reaches.
+//!
+//! The subset: the literals `None`, `True`, `False`, integers, floats and strings; names; attributes;
+//! `+ - * / // % **`; unary `+ - not`; `and`, `or`; chains of `== != < <= > >=`; `a if b else c`; lists;
+//! tuples; parentheses; calls with positional and keyword arguments. White space, comments and line joining
+//! are those of Python. Any other construct is refused when it is read; see [`parser`].
 
 pub(crate) mod ast;
 pub(crate) mod bigint;
@@ -21,8 +27,6 @@ pub(crate) mod builtins;
 pub(crate) mod mathmodule;
 pub(crate) mod object;
 pub(crate) mod parser;
-mod strings;
-mod tokenizer;
 mod unicode;
 mod unicode_tables;
 

@@ -12,3308 +12,1221 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Parser of a Python expression: `ast.parse(source, mode="eval")` of Python 3.12.
+//! Parser of the expressions the evaluator accepts.
 //!
-//! The rules are those of the PEG grammar of CPython, tried in the same order with the same memoized rules,
-//! in two passes: the first without the `invalid_` rules, the second, after a failure, with them. Which text
-//! is an expression, the tree it has, and the message and line of a syntax error all follow from that order.
+//! ```text
+//! expressions: expression (',' expression)* [',']          a tuple when a comma is written
+//! expression:  disjunction ['if' disjunction 'else' expression]
+//! disjunction: conjunction ('or' conjunction)*
+//! conjunction: inversion ('and' inversion)*
+//! inversion:   'not' inversion | comparison
+//! comparison:  sum (('==' | '!=' | '<' | '<=' | '>' | '>=') sum)*
+//! sum:         term (('+' | '-') term)*
+//! term:        factor (('*' | '/' | '//' | '%') factor)*
+//! factor:      ('+' | '-') factor | primary ['**' factor]
+//! primary:     atom ('.' NAME | '(' [argument (',' argument)* [',']] ')')*
+//! argument:    expression | NAME '=' expression            the ones with a name after the others
+//! atom:        NAME | 'None' | 'True' | 'False' | NUMBER | STRING+
+//!            | '(' [expression | expression ',' [expression (',' expression)* [',']]] ')'
+//!            | '[' [expression (',' expression)* [',']] ']'
+//! ```
+//!
+//! Numbers, strings, white space, comments and line joining are those of Python; names are ASCII; bytes,
+//! imaginary numbers, `...` and f-strings are no literals of the subset.
+//!
+//! No other construct of Python is parsed. The first token the expression cannot go on with ends the reading:
+//! where the token tells which construct was meant, the error is the `ValueError` that the evaluator of the
+//! Python builder had for that construct, otherwise a `SyntaxError`. A construct outside the subset is
+//! therefore an error wherever it is written, also in a branch that would not be evaluated.
+//!
+//! Python refuses a text that nests the rules of its grammar deeper than 6000. How many rules lie between a
+//! node and an operand depends on the place of the operand: the second operand of `or` is read two rules
+//! deeper than the first, an element of a list seven or eight rules below the list. Each function here takes
+//! the depth of the rule it stands for and adds those distances on the way down, so that an expression is
+//! refused here exactly when Python refuses it.
 
-use std::collections::HashMap;
-use std::rc::Rc;
-
-use super::ast::{BinOperator, BoolOperator, CmpOperator, Constant, Expr, ExprKind, ExprRef, Keyword, UnaryOperator};
+use super::ast::{BinOperator, BoolOperator, CmpOperator, Constant, Expr, ExprKind, Keyword, UnaryOperator};
 use super::bigint::BigInt;
-use super::strings::{self, StringError};
-use super::tokenizer::{Done, Token, TokenKind, Tokenizer};
-use super::unicode;
-use super::PyException;
+use super::object::PyValue;
+use super::{PyException, PyResult};
 
-/// Depth of rules at which CPython gives up on a source text.
-const MAXSTACK: usize = 6000;
-/// Decimal digits of an integer literal CPython converts (`sys.get_int_max_str_digits()`).
+/// Decimal digits of an integer Python converts from and to text (`sys.get_int_max_str_digits()`).
 pub(crate) const MAX_STR_DIGITS: usize = 4300;
+/// Depth of grammar rules at which Python gives up on a source text.
+const MAX_RULE_DEPTH: u32 = 6000;
+/// Depth of open brackets at which Python gives up on a source text.
+const MAX_BRACKETS: usize = 200;
+/// Rules Python enters below an expression before it knows that none is written there.
+const MISSING: u32 = 23;
 
-const KEYWORDS: [&str; 33] = [
-    "False", "None", "True", "and", "as", "assert", "break", "class", "continue", "def", "del", "elif", "else",
-    "except", "finally", "for", "from", "global", "if", "import", "in", "is", "lambda", "nonlocal", "not", "or",
-    "pass", "raise", "return", "try", "while", "with", "yield",
+/// Words that are no names.
+const KEYWORDS: [&str; 35] = [
+    "False", "None", "True", "and", "as", "assert", "async", "await", "break", "class", "continue", "def", "del",
+    "elif", "else", "except", "finally", "for", "from", "global", "if", "import", "in", "is", "lambda", "nonlocal",
+    "not", "or", "pass", "raise", "return", "try", "while", "with", "yield",
 ];
-const SOFT_KEYWORDS: [&str; 4] = ["_", "case", "match", "type"];
+/// Operators and delimiters, an operator before the ones that start it.
+const OPERATORS: [&str; 30] = [
+    "**", "//", "==", "!=", "<=", ">=", "<<", ">>", ":=", "(", ")", "[", "]", "{", "}", ",", ".", "+", "-", "*", "/",
+    "%", "<", ">", "=", "~", "|", "^", "&", "@",
+];
+/// Escape sequences of one letter and the characters they stand for.
+const ESCAPES: [(char, char); 10] = [
+    ('\\', '\\'),
+    ('\'', '\''),
+    ('"', '"'),
+    ('a', '\u{7}'),
+    ('b', '\u{8}'),
+    ('f', '\u{c}'),
+    ('n', '\n'),
+    ('r', '\r'),
+    ('t', '\t'),
+    ('v', '\u{b}'),
+];
+/// Words that may follow a number without a space.
+const WORDS_AFTER_NUMBER: [&str; 8] = ["and", "else", "for", "if", "in", "is", "not", "or"];
 
-/// Marker of a raised error: the error itself is in `Parser::error`.
-#[derive(Debug)]
-struct Raised;
-
-type PResult<T> = Result<Option<T>, Raised>;
-
-/// The value of an expression or the end of the alternative being tried.
-macro_rules! m {
-    ($e:expr) => {
-        match $e? {
-            Some(value) => value,
-            None => return Ok(None),
-        }
-    };
+#[derive(Debug, PartialEq)]
+enum Token {
+    Name(String),
+    Int(BigInt),
+    Float(f64),
+    Str(String),
+    /// An operator, a delimiter or a reserved word.
+    Op(&'static str),
+    /// A literal outside the subset: the message of the error for it.
+    Unsupported(String),
+    /// The end of the line that holds the expression.
+    Newline,
+    End,
 }
 
-/// Tries one alternative of a rule; the rule ends with its value when it matches.
-macro_rules! alt {
-    ($p:ident, $body:expr) => {{
-        let mark = $p.mark;
-        let attempt: PResult<_> = $body;
-        match attempt? {
-            Some(value) => return Ok(Some(value)),
-            None => $p.mark = mark,
-        }
-    }};
+/// Splitter of the source text into tokens.
+struct Lexer<'a> {
+    source: &'a str,
+    pos: usize,
+    /// Where the token read last starts.
+    start: usize,
+    /// Open brackets, the innermost last.
+    brackets: Vec<u8>,
+    /// Whether the next token starts a line.
+    line_start: bool,
 }
 
-/// Tries one alternative of an `invalid_` rule: once its pattern matches, the rule ends, with an error raised
-/// or with no match.
-macro_rules! inv {
-    ($p:ident, $body:expr) => {{
-        let mark = $p.mark;
-        let attempt: PResult<()> = $body;
-        match attempt? {
-            Some(()) => return Ok(None),
-            None => $p.mark = mark,
-        }
-    }};
+fn is_word_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_'
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-enum Rule {
-    Expression,
-    StarExpression,
-    Disjunction,
-    Conjunction,
-    Inversion,
-    BitwiseOr,
-    BitwiseXor,
-    BitwiseAnd,
-    ShiftExpr,
-    Sum,
-    Term,
-    Factor,
-    AwaitPrimary,
-    Primary,
-    Strings,
-    Arguments,
-    StarTarget,
-    TargetWithStarAtom,
-    TPrimary,
-    InvalidNamedExpression,
-}
-
-/// Arguments of a call as the `args` rule collects them.
-#[derive(Clone)]
-struct CallArgs {
-    args: Vec<ExprRef>,
-    keywords: Rc<Vec<Keyword>>,
-}
-
-#[derive(Clone)]
-enum Memo {
-    Expr(Option<ExprRef>),
-    Args(Option<CallArgs>),
-}
-
-/// An argument of the keyword part of a call: a keyword, or a starred expression among the keywords.
-enum KeywordOrStarred {
-    Keyword(Keyword),
-    Starred(ExprRef),
-}
-
-/// One `for ... in ... if ...` clause.
-struct Comprehension;
-
-/// Reader of one expression: the tokens read so far, the position among them, and the memo of the rules.
-pub(super) struct Parser {
-    tok: Tokenizer,
-    tokens: Vec<Token>,
-    mark: usize,
-    level: usize,
-    call_invalid_rules: bool,
-    memo: HashMap<(usize, Rule), (Memo, usize)>,
-    error: Option<PyException>,
-}
-
-fn node(kind: ExprKind, lineno: u32, col_offset: i64) -> ExprRef {
-    Rc::new(Expr::new(kind, lineno, col_offset))
-}
-
-fn like(kind: ExprKind, start: &ExprRef) -> ExprRef {
-    node(kind, start.lineno, start.col_offset)
-}
-
-/// Parses *source* as `ast.parse(source, mode="eval")` does and returns the body of the tree.
-pub(crate) fn parse_expression(source: &str) -> Result<ExprRef, PyException> {
-    if source.contains('\0') {
-        return Err(PyException::new(
-            "SyntaxError",
-            "source code string cannot contain null bytes",
-        ));
-    }
-    let mut parser = Parser {
-        tok: Tokenizer::new(source),
-        tokens: Vec::new(),
-        mark: 0,
-        level: 0,
-        call_invalid_rules: false,
-        memo: HashMap::new(),
-        error: None,
-    };
-    parser.run()
-}
-
-impl Parser {
-    // ---------------------------------------------------------------------------------------------------------
-    // Errors
-
-    fn raise(&mut self, class: &'static str, message: String) -> Raised {
-        if self.error.is_none() {
-            self.error = Some(PyException::new(class, message));
-        }
-        Raised
+impl<'a> Lexer<'a> {
+    fn peek(&self) -> Option<u8> {
+        self.source.as_bytes().get(self.pos).copied()
     }
 
-    fn raise_at(&mut self, class: &'static str, message: impl AsRef<str>, lineno: u32) -> Raised {
-        self.raise(class, format!("{} (<unknown>, line {lineno})", message.as_ref()))
+    fn at_digit(&self) -> bool {
+        self.peek().map_or(false, |byte| byte.is_ascii_digit())
     }
 
-    /// A syntax error at the last token read.
-    fn raise_syntax(&mut self, message: impl AsRef<str>) -> Raised {
-        let lineno = self.tokens.last().map_or(0, |token| token.lineno);
-        self.raise_at("SyntaxError", message, lineno)
+    /// The error of a text that is no expression, with the line of a position.
+    fn syntax_error(&self, pos: usize) -> PyException {
+        let line = 1 + self.source.as_bytes()[..pos]
+            .iter()
+            .filter(|byte| **byte == b'\n')
+            .count();
+        PyException::new("SyntaxError", format!("invalid syntax (<unknown>, line {line})"))
     }
 
-    fn raise_indentation(&mut self, message: &str) -> Raised {
-        let lineno = self.tokens.last().map_or(0, |token| token.lineno);
-        self.raise_at("IndentationError", message, lineno)
+    fn error(&self) -> PyException {
+        self.syntax_error(self.pos)
     }
 
-    /// A syntax error at the token the parser stands on.
-    fn raise_on_next_token(&mut self, message: &str) -> Raised {
-        if self.error.is_some() {
-            return Raised;
+    /// Skips a backslash and the line end it joins; more text has to follow.
+    fn continuation(&mut self) -> PyResult<()> {
+        let bytes = self.source.as_bytes();
+        if bytes.get(self.pos + 1) != Some(&b'\n') || self.pos + 2 >= bytes.len() {
+            return Err(self.error());
         }
-        if self.mark == self.tokens.len() && self.fill_token().is_err() {
-            return Raised;
-        }
-        let lineno = self.tokens[self.mark].lineno;
-        self.raise_at("SyntaxError", message, lineno)
+        self.pos += 2;
+        Ok(())
     }
 
-    fn raise_unclosed_parentheses(&mut self) -> Raised {
-        match self.tok.innermost_open() {
-            Some((open, lineno)) => self.raise_at("SyntaxError", format!("'{open}' was never closed"), lineno),
-            None => self.raise_syntax("unexpected EOF while parsing"),
+    /// Skips the white space a line starts with and tells whether it indents the line. A form feed starts
+    /// the count again; a line joined by a backslash is indented as the line before the backslash was.
+    fn indentation(&mut self) -> PyResult<bool> {
+        let mut indented = false;
+        let mut joined = false;
+        loop {
+            match self.peek() {
+                Some(b' ' | b'\t') => indented = true,
+                Some(0x0c) => indented = false,
+                Some(b'\\') => {
+                    joined |= indented;
+                    self.continuation()?;
+                    continue;
+                }
+                _ => return Ok(indented || joined),
+            }
+            self.pos += 1;
         }
     }
 
-    /// The error of an error token.
-    fn tokenizer_error(&mut self) -> Raised {
-        if let Some(error) = self.tok.error.clone() {
-            return self.raise_at("SyntaxError", error.message, error.lineno);
-        }
-        let lineno = self.tok.lineno;
-        match self.tok.done {
-            Done::Eof => {
-                if self.tok.level() > 0 {
-                    self.raise_unclosed_parentheses()
-                } else {
-                    self.raise_syntax("unexpected EOF while parsing")
+    fn next(&mut self) -> PyResult<Token> {
+        loop {
+            // A line of white space or of a comment is no line of the expression.
+            let mut blank = false;
+            if self.line_start {
+                self.line_start = false;
+                let indented = self.indentation()?;
+                blank = matches!(self.peek(), Some(b'#' | b'\n'));
+                if indented && !blank && self.brackets.is_empty() {
+                    return Err(self.error());
                 }
             }
-            Done::Dedent => self.raise_indentation("unindent does not match any outer indentation level"),
-            Done::TabSpace => self.raise_at("TabError", "inconsistent use of tabs and spaces in indentation", lineno),
-            Done::TooDeep => self.raise_at("IndentationError", "too many levels of indentation", lineno),
-            Done::LineCont => self.raise_at(
-                "SyntaxError",
-                "unexpected character after line continuation character",
-                lineno,
-            ),
-            _ => self.raise_at("SyntaxError", "unknown parsing error", lineno),
+            loop {
+                while matches!(self.peek(), Some(b' ' | b'\t' | 0x0c)) {
+                    self.pos += 1;
+                }
+                if self.peek() == Some(b'#') {
+                    while !matches!(self.peek(), Some(b'\n') | None) {
+                        self.pos += 1;
+                    }
+                }
+                self.start = self.pos;
+                let Some(byte) = self.peek() else {
+                    return if self.brackets.is_empty() {
+                        Ok(Token::End)
+                    } else {
+                        Err(self.error())
+                    };
+                };
+                match byte {
+                    b'\n' => {
+                        self.pos += 1;
+                        self.line_start = true;
+                        if blank || !self.brackets.is_empty() {
+                            break;
+                        }
+                        return Ok(Token::Newline);
+                    }
+                    b'\\' => self.continuation()?,
+                    b'\'' | b'"' => return self.string(false),
+                    b'.' if self
+                        .source
+                        .as_bytes()
+                        .get(self.pos + 1)
+                        .map_or(false, u8::is_ascii_digit) =>
+                    {
+                        return self.number();
+                    }
+                    _ if byte.is_ascii_digit() => return self.number(),
+                    _ if is_word_byte(byte) => return self.word(),
+                    _ => return self.operator(),
+                }
+            }
         }
     }
 
-    // ---------------------------------------------------------------------------------------------------------
-    // Tokens
-
-    fn fill_token(&mut self) -> Result<(), Raised> {
-        let mut token = self.tok.get();
-        if token.kind == TokenKind::Name && KEYWORDS.contains(&token.text.as_str()) {
-            token.kind = TokenKind::Keyword;
+    /// A name, a reserved word, or the string literal the letters are the prefix of.
+    fn word(&mut self) -> PyResult<Token> {
+        let source = self.source;
+        while self.peek().map_or(false, is_word_byte) {
+            self.pos += 1;
         }
-        let is_error = token.kind == TokenKind::ErrorToken;
-        self.tokens.push(token);
-        if is_error {
-            return Err(self.tokenizer_error());
+        let word = &source[self.start..self.pos];
+        if matches!(self.peek(), Some(b'\'' | b'"')) {
+            match word.to_ascii_lowercase().as_str() {
+                "r" => return self.string(true),
+                "u" => return self.string(false),
+                "b" | "br" | "rb" => return Ok(Token::Unsupported("unsupported constant: bytes literal".to_string())),
+                "f" | "fr" | "rf" => {
+                    return Ok(Token::Unsupported(
+                        "unsupported expression element: JoinedStr".to_string(),
+                    ));
+                }
+                _ => {}
+            }
         }
-        Ok(())
+        Ok(match KEYWORDS.iter().find(|keyword| **keyword == word) {
+            Some(keyword) => Token::Op(keyword),
+            None => Token::Name(word.to_string()),
+        })
     }
 
-    fn ensure(&mut self) -> Result<(), Raised> {
-        if self.mark == self.tokens.len() {
-            self.fill_token()?;
+    fn operator(&mut self) -> PyResult<Token> {
+        let rest = &self.source.as_bytes()[self.pos..];
+        if rest.starts_with(b"...") {
+            return Ok(Token::Unsupported("unsupported constant: Ellipsis".to_string()));
         }
-        Ok(())
-    }
-
-    /// The operator or reserved word *text*.
-    fn tok(&mut self, text: &str) -> PResult<usize> {
-        self.ensure()?;
-        let token = &self.tokens[self.mark];
-        if matches!(token.kind, TokenKind::Op | TokenKind::Keyword) && token.text == text {
-            self.mark += 1;
-            return Ok(Some(self.mark - 1));
+        let Some(operator) = OPERATORS.iter().find(|operator| rest.starts_with(operator.as_bytes())) else {
+            return Err(self.error());
+        };
+        match rest[0] {
+            b'(' | b'[' | b'{' => {
+                if self.brackets.len() >= MAX_BRACKETS {
+                    return Err(self.error());
+                }
+                self.brackets.push(rest[0]);
+            }
+            b')' | b']' | b'}' => {
+                let open = self.brackets.pop();
+                if !matches!(
+                    (open, rest[0]),
+                    (Some(b'('), b')') | (Some(b'['), b']') | (Some(b'{'), b'}')
+                ) {
+                    return Err(self.error());
+                }
+            }
+            _ => {}
         }
-        Ok(None)
+        self.pos += operator.len();
+        Ok(Token::Op(operator))
     }
 
-    fn kind(&mut self, kind: TokenKind) -> PResult<usize> {
-        self.ensure()?;
-        if self.tokens[self.mark].kind == kind {
-            self.mark += 1;
-            return Ok(Some(self.mark - 1));
+    /// Reads digits with single underscores between them, from a digit on.
+    fn digits(&mut self) -> PyResult<()> {
+        loop {
+            while self.at_digit() {
+                self.pos += 1;
+            }
+            if self.peek() != Some(b'_') {
+                return Ok(());
+            }
+            self.pos += 1;
+            if !self.at_digit() {
+                return Err(self.error());
+            }
         }
-        Ok(None)
     }
 
-    fn line(&self, token: usize) -> u32 {
-        self.tokens[token].lineno
-    }
-
-    fn name_token(&mut self) -> PResult<ExprRef> {
-        let index = m!(self.kind(TokenKind::Name));
-        let token = &self.tokens[index];
-        let name = unicode::normalize_identifier(&token.text);
-        Ok(Some(node(ExprKind::Name(name), token.lineno, token.col_offset)))
-    }
-
-    fn soft_keyword(&mut self) -> PResult<ExprRef> {
-        self.ensure()?;
-        let token = &self.tokens[self.mark];
-        // The text is compared up to its own length: a name that starts a soft keyword counts as one.
-        let starts_keyword = SOFT_KEYWORDS
+    fn number(&mut self) -> PyResult<Token> {
+        let source = self.source;
+        let bytes = source.as_bytes();
+        let radix = match (bytes[self.pos], bytes.get(self.pos + 1).map(u8::to_ascii_lowercase)) {
+            (b'0', Some(b'x')) => 16,
+            (b'0', Some(b'o')) => 8,
+            (b'0', Some(b'b')) => 2,
+            _ => 10,
+        };
+        let mut float = false;
+        let mut imaginary = false;
+        if radix == 10 {
+            if self.at_digit() {
+                self.digits()?;
+            }
+            if self.peek() == Some(b'.') {
+                self.pos += 1;
+                float = true;
+                if self.at_digit() {
+                    self.digits()?;
+                }
+            }
+            if matches!(self.peek(), Some(b'e' | b'E')) {
+                let signed = matches!(bytes.get(self.pos + 1), Some(b'+' | b'-'));
+                let exponent = self.pos + 1 + usize::from(signed);
+                if bytes.get(exponent).map_or(false, u8::is_ascii_digit) {
+                    self.pos = exponent;
+                    self.digits()?;
+                    float = true;
+                } else if signed {
+                    return Err(self.error());
+                }
+            }
+            if matches!(self.peek(), Some(b'j' | b'J')) {
+                self.pos += 1;
+                imaginary = true;
+            }
+        } else {
+            let is_digit = |byte: Option<u8>| byte.map_or(false, |byte| (byte as char).is_digit(radix));
+            self.pos += 2;
+            loop {
+                if self.peek() == Some(b'_') {
+                    self.pos += 1;
+                }
+                if !is_digit(self.peek()) {
+                    return Err(self.error());
+                }
+                while is_digit(self.peek()) {
+                    self.pos += 1;
+                }
+                if self.peek() != Some(b'_') {
+                    break;
+                }
+            }
+        }
+        // A letter or digit may follow only as the start of an operator word: `1if x else 2`.
+        let word_end = bytes[self.pos..]
             .iter()
-            .any(|keyword| keyword.starts_with(token.text.as_str()));
-        if token.kind != TokenKind::Name || !starts_keyword {
-            return Ok(None);
+            .position(|byte| !is_word_byte(*byte))
+            .map_or(bytes.len(), |length| self.pos + length);
+        if word_end > self.pos && !WORDS_AFTER_NUMBER.contains(&&source[self.pos..word_end]) {
+            return Err(self.error());
         }
-        self.name_token()
+
+        let text: String = source[self.start..self.pos].chars().filter(|c| *c != '_').collect();
+        let invalid = || self.error();
+        if radix != 10 {
+            return BigInt::parse_radix(&text.as_bytes()[2..], radix)
+                .map(Token::Int)
+                .ok_or_else(invalid);
+        }
+        if imaginary {
+            let part: f64 = text[..text.len() - 1].parse().map_err(|_| invalid())?;
+            let constant = PyValue::Complex(0.0, part).repr()?;
+            return Ok(Token::Unsupported(format!("unsupported constant: {constant}")));
+        }
+        if !float {
+            if text.bytes().all(|byte| byte == b'0') {
+                // Zeros alone are an integer, whatever their number.
+                return Ok(Token::Int(BigInt::zero()));
+            }
+            if !text.starts_with('0') {
+                if text.len() > MAX_STR_DIGITS {
+                    return Err(invalid());
+                }
+                return BigInt::parse_radix(text.as_bytes(), 10)
+                    .map(Token::Int)
+                    .ok_or_else(invalid);
+            }
+            // Digits after a zero are no integer. Python reads them as a float where the word `else`
+            // follows them, by the rule of the exponent letter.
+            if self.peek() != Some(b'e') {
+                return Err(invalid());
+            }
+        }
+        text.parse().map(Token::Float).map_err(|_| invalid())
     }
 
-    fn number_token(&mut self) -> PResult<ExprRef> {
-        let index = m!(self.kind(TokenKind::Number));
-        let (lineno, col_offset) = (self.tokens[index].lineno, self.tokens[index].col_offset);
-        let text: String = self.tokens[index].text.chars().filter(|c| *c != '_').collect();
-        match parse_number(&text) {
-            Ok(constant) => Ok(Some(node(ExprKind::Constant(constant), lineno, col_offset))),
-            Err(message) => Err(self.raise_at(
-                "SyntaxError",
-                format!(
-                    "{message} - Consider hexadecimal for huge integer literals to avoid decimal conversion limits."
-                ),
-                lineno,
-            )),
+    /// A string literal from its opening quote on.
+    fn string(&mut self, raw: bool) -> PyResult<Token> {
+        let source = self.source;
+        let bytes = source.as_bytes();
+        let quote = bytes[self.pos];
+        let width = if bytes[self.pos..].starts_with(&[quote; 3]) {
+            3
+        } else {
+            1
+        };
+        let body_start = self.pos + width;
+        let mut pos = body_start;
+        // Closing quotes read in a row.
+        let mut closing = 0;
+        while closing < width {
+            match bytes.get(pos) {
+                None => return Err(self.error()),
+                Some(b'\n') if width == 1 => return Err(self.error()),
+                Some(byte) if *byte == quote => closing += 1,
+                Some(b'\\') => {
+                    closing = 0;
+                    pos += 1;
+                }
+                Some(_) => closing = 0,
+            }
+            pos += 1;
+        }
+        self.pos = pos;
+        let body = &source[body_start..pos - width];
+        if raw || !body.contains('\\') {
+            return Ok(Token::Str(body.to_string()));
+        }
+        self.unescape(body).map(Token::Str)
+    }
+
+    /// Text of a literal body with escape sequences.
+    fn unescape(&self, body: &str) -> PyResult<String> {
+        let mut out = String::with_capacity(body.len());
+        let mut chars = body.chars();
+        while let Some(c) = chars.next() {
+            if c != '\\' {
+                out.push(c);
+                continue;
+            }
+            let escape = chars.next().ok_or_else(|| self.error())?;
+            if let Some((_, c)) = ESCAPES.iter().find(|(letter, _)| *letter == escape) {
+                out.push(*c);
+                continue;
+            }
+            let digits = match escape {
+                '\n' => continue,
+                '0'..='7' => {
+                    let mut value = escape as u32 - '0' as u32;
+                    for _ in 0..2 {
+                        match chars.clone().next().and_then(|c| c.to_digit(8)) {
+                            Some(digit) => value = value * 8 + digit,
+                            None => break,
+                        }
+                        chars.next();
+                    }
+                    out.extend(char::from_u32(value));
+                    continue;
+                }
+                'x' => 2,
+                'u' => 4,
+                'U' => 8,
+                'N' => {
+                    let rest = chars.as_str();
+                    return Err(match rest.strip_prefix('{').and_then(|name| name.find('}')) {
+                        Some(length) if length > 0 => {
+                            PyException::value_error("a \\N{...} character name escape is not supported")
+                        }
+                        _ => self.error(),
+                    });
+                }
+                other => {
+                    out.push('\\');
+                    out.push(other);
+                    continue;
+                }
+            };
+            let mut value = 0u32;
+            for _ in 0..digits {
+                let digit = chars.next().filter(char::is_ascii).and_then(|c| c.to_digit(16));
+                value = (value << 4) | digit.ok_or_else(|| self.error())?;
+            }
+            match char::from_u32(value) {
+                Some(c) => out.push(c),
+                None if value > 0x10ffff => return Err(self.error()),
+                None => {
+                    return Err(PyException::value_error(format!(
+                        "a string holding the surrogate U+{value:04X} is not supported"
+                    )));
+                }
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// A sign or the base of a power that waits for the operand to its right.
+enum Prefix {
+    Sign(UnaryOperator),
+    Base(Expr),
+}
+
+fn node(kind: ExprKind) -> Expr {
+    Expr::new(kind)
+}
+
+fn binary(left: Expr, op: BinOperator, right: Expr) -> Expr {
+    node(ExprKind::BinOp {
+        left: Box::new(left),
+        op,
+        right: Box::new(right),
+    })
+}
+
+fn unary(op: UnaryOperator, operand: Expr) -> Expr {
+    node(ExprKind::UnaryOp {
+        op,
+        operand: Box::new(operand),
+    })
+}
+
+fn unsupported_element(name: &str) -> PyException {
+    PyException::value_error(format!("unsupported expression element: {name}"))
+}
+
+fn unsupported_comparison(name: &str) -> PyException {
+    PyException::value_error(format!("unsupported comparison: {name}"))
+}
+
+struct Parser<'a> {
+    lexer: Lexer<'a>,
+    /// The token not taken yet and where it starts.
+    token: Token,
+    start: usize,
+    /// The token after it, when it was looked at.
+    peeked: Option<(Token, usize)>,
+}
+
+/// Parses *source* as `ast.parse(source, mode="eval")` reads the expressions of the subset, and returns the
+/// body of the tree.
+pub(crate) fn parse_expression(source: &str) -> PyResult<Expr> {
+    // Python reads CR and CR LF as line ends.
+    let source = source.replace("\r\n", "\n").replace('\r', "\n");
+    let mut parser = Parser {
+        lexer: Lexer {
+            source: &source,
+            pos: 0,
+            start: 0,
+            brackets: Vec::new(),
+            line_start: true,
+        },
+        token: Token::End,
+        start: 0,
+        peeked: None,
+    };
+    if source.contains('\0') {
+        return Err(parser.lexer.error());
+    }
+    parser.advance()?;
+    let tree = parser.expressions()?;
+    while parser.token == Token::Newline {
+        parser.advance()?;
+    }
+    if parser.token != Token::End {
+        return Err(parser.unexpected());
+    }
+    Ok(tree)
+}
+
+impl Parser<'_> {
+    fn advance(&mut self) -> PyResult<()> {
+        (self.token, self.start) = match self.peeked.take() {
+            Some(peeked) => peeked,
+            None => (self.lexer.next()?, self.lexer.start),
+        };
+        Ok(())
+    }
+
+    fn at(&self, operator: &str) -> bool {
+        matches!(self.token, Token::Op(text) if text == operator)
+    }
+
+    /// Takes the operator or reserved word when the reader stands on it.
+    fn take(&mut self, operator: &str) -> PyResult<bool> {
+        let found = self.at(operator);
+        if found {
+            self.advance()?;
+        }
+        Ok(found)
+    }
+
+    fn expect(&mut self, operator: &str) -> PyResult<()> {
+        if self.take(operator)? {
+            Ok(())
+        } else {
+            Err(self.unexpected())
         }
     }
 
-    /// Whether *f* matches here; nothing is read either way.
-    fn look<T>(&mut self, f: impl FnOnce(&mut Self) -> PResult<T>) -> Result<bool, Raised> {
-        let mark = self.mark;
-        let result = f(self)?;
-        self.mark = mark;
-        Ok(result.is_some())
+    /// Whether the token after the current one is the operator.
+    fn followed_by(&mut self, operator: &str) -> PyResult<bool> {
+        if self.peeked.is_none() {
+            self.peeked = Some((self.lexer.next()?, self.lexer.start));
+        }
+        Ok(matches!(&self.peeked, Some((Token::Op(text), _)) if *text == operator))
     }
 
-    fn look_tok(&mut self, text: &str) -> Result<bool, Raised> {
-        self.look(|p| p.tok(text))
+    /// The error of the token the expression cannot go on with: where the token tells the construct of
+    /// Python that was meant, the error the evaluator has for that construct.
+    fn unexpected(&self) -> PyException {
+        let element = match &self.token {
+            Token::Unsupported(message) => return PyException::value_error(message.clone()),
+            Token::Op("~") => "UnaryOp",
+            Token::Op("|" | "^" | "&" | "<<" | ">>" | "@") => "BinOp",
+            Token::Op("[") => "Subscript",
+            Token::Op("*") => "Starred",
+            Token::Op("{") => "Dict or Set",
+            Token::Op(":=") => "NamedExpr",
+            Token::Op("lambda") => "Lambda",
+            Token::Op("await") => "Await",
+            Token::Op("yield") => "Yield",
+            Token::Op("for") if self.lexer.brackets.last() == Some(&b'[') => "ListComp",
+            Token::Op("for") if self.lexer.brackets.last() == Some(&b'(') => "GeneratorExp",
+            _ => return self.lexer.syntax_error(self.start),
+        };
+        unsupported_element(element)
     }
 
-    // ---------------------------------------------------------------------------------------------------------
-    // Rule machinery
-
-    fn enter(&mut self) -> Result<(), Raised> {
-        if self.level >= MAXSTACK {
-            return Err(self.raise(
+    /// Refuses the expression when Python would have to nest its rules deeper than it does.
+    fn reach(&self, depth: u32) -> PyResult<()> {
+        if depth > MAX_RULE_DEPTH {
+            return Err(PyException::new(
                 "MemoryError",
-                "Parser stack overflowed - Python source too complex to parse".to_string(),
+                "Parser stack overflowed - Python source too complex to parse",
             ));
         }
-        self.level += 1;
         Ok(())
     }
 
-    /// Runs a rule one level deeper.
-    fn rule<T>(&mut self, body: impl FnOnce(&mut Self) -> PResult<T>) -> PResult<T> {
-        self.enter()?;
-        let result = body(self);
-        self.level -= 1;
-        result
-    }
-
-    /// A group of the grammar: where it does not match, nothing is read.
-    fn group<T>(&mut self, body: impl FnOnce(&mut Self) -> PResult<T>) -> PResult<T> {
-        self.enter()?;
-        let mark = self.mark;
-        let result = body(self);
-        self.level -= 1;
-        if let Ok(None) = result {
-            self.mark = mark;
-        }
-        result
-    }
-
-    fn loop0<T>(&mut self, mut element: impl FnMut(&mut Self) -> PResult<T>) -> Result<Vec<T>, Raised> {
-        self.enter()?;
-        let mut items = Vec::new();
-        loop {
-            let mark = self.mark;
-            match element(self) {
-                Ok(Some(item)) => items.push(item),
-                Ok(None) => {
-                    self.mark = mark;
-                    break;
-                }
-                Err(raised) => {
-                    self.level -= 1;
-                    return Err(raised);
-                }
-            }
-        }
-        self.level -= 1;
-        Ok(items)
-    }
-
-    fn loop1<T>(&mut self, element: impl FnMut(&mut Self) -> PResult<T>) -> PResult<Vec<T>> {
-        let items = self.loop0(element)?;
-        Ok(if items.is_empty() { None } else { Some(items) })
-    }
-
-    /// One or more *element*, separated by the operator *separator*.
-    fn gather<T>(&mut self, separator: &str, mut element: impl FnMut(&mut Self) -> PResult<T>) -> PResult<Vec<T>> {
-        self.enter()?;
-        let mark = self.mark;
-        let result = (|| {
-            let first = m!(element(self));
-            let mut items = vec![first];
-            let rest = self.loop0(|p| {
-                m!(p.tok(separator));
-                element(p)
-            })?;
-            items.extend(rest);
-            Ok(Some(items))
-        })();
-        self.level -= 1;
-        if let Ok(None) = result {
-            self.mark = mark;
-        }
-        result
-    }
-
-    fn memoized(&mut self, rule: Rule, body: fn(&mut Self) -> PResult<ExprRef>) -> PResult<ExprRef> {
-        self.enter()?;
-        let result = (|| {
-            self.ensure()?;
-            if let Some((Memo::Expr(value), end)) = self.memo.get(&(self.mark, rule)) {
-                let (value, end) = (value.clone(), *end);
-                self.mark = end;
-                return Ok(value);
-            }
-            let start = self.mark;
-            let value = body(self)?;
-            if value.is_none() {
-                self.mark = start;
-            }
-            self.memo.insert((start, rule), (Memo::Expr(value.clone()), self.mark));
-            Ok(value)
-        })();
-        self.level -= 1;
-        result
-    }
-
-    /// A rule that refers to itself at its start: the match is grown from the shortest one.
-    fn left_recursive(&mut self, rule: Rule, raw: fn(&mut Self) -> PResult<ExprRef>) -> PResult<ExprRef> {
-        self.enter()?;
-        let result = (|| {
-            self.ensure()?;
-            if let Some((Memo::Expr(value), end)) = self.memo.get(&(self.mark, rule)) {
-                let (value, end) = (value.clone(), *end);
-                self.mark = end;
-                return Ok(value);
-            }
-            let mark = self.mark;
-            let mut resmark = self.mark;
-            let mut result: Option<ExprRef> = None;
-            loop {
-                self.memo.insert((mark, rule), (Memo::Expr(result.clone()), self.mark));
-                self.mark = mark;
-                let raw_result = self.rule(raw)?;
-                match raw_result {
-                    Some(value) if self.mark > resmark => {
-                        resmark = self.mark;
-                        result = Some(value);
-                    }
-                    _ => break,
-                }
-            }
-            self.mark = resmark;
-            Ok(result)
-        })();
-        self.level -= 1;
-        result
-    }
-
-    // ---------------------------------------------------------------------------------------------------------
-    // Driver
-
-    fn run(&mut self) -> Result<ExprRef, PyException> {
-        if let Ok(Some(tree)) = self.eval() {
-            return Ok(tree);
-        }
-        if let Some(error) = &self.error {
-            if !matches!(error.class, "SyntaxError" | "IndentationError" | "TabError") {
-                return Err(error.clone());
-            }
-        }
-        let last_token = self.tokens.len().saturating_sub(1);
-        if self.error.is_none() {
-            // The second pass, with the rules that only explain a failure.
-            self.memo.clear();
-            self.mark = 0;
-            self.level = 0;
-            self.call_invalid_rules = true;
-            let _ = self.eval();
-        }
-        self.set_syntax_error(last_token);
-        Err(self
-            .error
-            .clone()
-            .unwrap_or_else(|| PyException::new("SyntaxError", "invalid syntax")))
-    }
-
-    fn set_syntax_error(&mut self, last_token: usize) {
-        if let Some(error) = &self.error {
-            let tokenizer_ok = self.tok.done == Done::Ok;
-            if tokenizer_ok && matches!(error.class, "SyntaxError" | "IndentationError" | "TabError") {
-                self.tokenize_full_source_to_check_for_errors();
-            }
-            return;
-        }
-        if self.tokens.is_empty() {
-            self.raise_at("SyntaxError", "error at start before reading any input", 0);
-            return;
-        }
-        let kind = self.tokens[last_token].kind;
-        if kind == TokenKind::ErrorToken && self.tok.done == Done::Eof {
-            if self.tok.level() > 0 {
-                self.raise_unclosed_parentheses();
-            } else {
-                self.raise_syntax("unexpected EOF while parsing");
-            }
-            return;
-        }
-        if kind == TokenKind::Indent || kind == TokenKind::Dedent {
-            let message = if kind == TokenKind::Indent {
-                "unexpected indent"
-            } else {
-                "unexpected unindent"
-            };
-            self.raise_indentation(message);
-            return;
-        }
-        let lineno = self.tokens[last_token].lineno;
-        self.raise_at("SyntaxError", "invalid syntax", lineno);
-        self.tokenize_full_source_to_check_for_errors();
-    }
-
-    /// Reads the rest of the text: an error of the tokenizer there replaces the error of the parser.
-    fn tokenize_full_source_to_check_for_errors(&mut self) {
-        let current_err_line = self.tokens.last().map_or(0, |token| token.lineno);
-        let mut replacement: Option<PyException> = None;
-        loop {
-            let token = self.tok.get();
-            match token.kind {
-                TokenKind::ErrorToken => {
-                    if let Some(error) = self.tok.error.clone() {
-                        replacement = Some(PyException::new(
-                            "SyntaxError",
-                            format!("{} (<unknown>, line {})", error.message, error.lineno),
-                        ));
-                    } else if let Some((open, lineno)) = self.tok.innermost_open() {
-                        if current_err_line > lineno {
-                            replacement = Some(PyException::new(
-                                "SyntaxError",
-                                format!("'{open}' was never closed (<unknown>, line {lineno})"),
-                            ));
-                        }
-                    }
-                    break;
-                }
-                TokenKind::EndMarker => break,
-                _ => continue,
-            }
-        }
-        if let Some(error) = replacement {
-            if !self.tok.inside_fstring() {
-                self.error = Some(error);
-            }
-        }
-    }
-
-    // ---------------------------------------------------------------------------------------------------------
-    // Rules, in the order of the grammar
-
-    /// eval: expressions NEWLINE* ENDMARKER
-    fn eval(&mut self) -> PResult<ExprRef> {
-        self.rule(|p| {
-            let a = m!(p.expressions());
-            p.loop0(|p| p.kind(TokenKind::Newline))?;
-            m!(p.kind(TokenKind::EndMarker));
-            Ok(Some(a))
-        })
-    }
-
-    fn expressions(&mut self) -> PResult<ExprRef> {
-        self.rule(|p| {
-            alt!(p, {
-                (|| {
-                    let a = m!(p.expression());
-                    let b = m!(p.loop1(|p| {
-                        p.group(|p| {
-                            m!(p.tok(","));
-                            p.expression()
-                        })
-                    }));
-                    p.tok(",")?;
-                    let mut elts = vec![a.clone()];
-                    elts.extend(b);
-                    Ok(Some(like(ExprKind::Tuple(elts), &a)))
-                })()
-            });
-            alt!(p, {
-                (|| {
-                    let a = m!(p.expression());
-                    m!(p.tok(","));
-                    Ok(Some(like(ExprKind::Tuple(vec![a.clone()]), &a)))
-                })()
-            });
-            p.expression()
-        })
-    }
-
-    fn expression(&mut self) -> PResult<ExprRef> {
-        self.memoized(Rule::Expression, |p| {
-            if p.call_invalid_rules {
-                alt!(p, p.invalid_expression());
-                alt!(p, p.invalid_legacy_expression());
-            }
-            alt!(p, p.if_expression());
-            alt!(p, p.disjunction());
-            p.lambdef()
-        })
-    }
-
-    /// disjunction 'if' disjunction 'else' expression
-    fn if_expression(&mut self) -> PResult<ExprRef> {
-        let a = m!(self.disjunction());
-        m!(self.tok("if"));
-        let b = m!(self.disjunction());
-        m!(self.tok("else"));
-        let c = m!(self.expression());
-        Ok(Some(like(
-            ExprKind::IfExp {
-                test: b,
-                body: a.clone(),
-                orelse: c,
-            },
-            &a,
-        )))
-    }
-
-    fn yield_expr(&mut self) -> PResult<ExprRef> {
-        self.rule(|p| {
-            alt!(p, {
-                (|| {
-                    let start = m!(p.tok("yield"));
-                    m!(p.tok("from"));
-                    m!(p.expression());
-                    Ok(Some(node(
-                        ExprKind::YieldFrom,
-                        p.line(start),
-                        p.tokens[start].col_offset,
-                    )))
-                })()
-            });
-            let start = m!(p.tok("yield"));
-            p.star_expressions()?;
-            Ok(Some(node(ExprKind::Yield, p.line(start), p.tokens[start].col_offset)))
-        })
-    }
-
-    fn star_expressions(&mut self) -> PResult<ExprRef> {
-        self.rule(|p| {
-            alt!(p, {
-                (|| {
-                    let a = m!(p.star_expression());
-                    let b = m!(p.loop1(|p| {
-                        p.group(|p| {
-                            m!(p.tok(","));
-                            p.star_expression()
-                        })
-                    }));
-                    p.tok(",")?;
-                    let mut elts = vec![a.clone()];
-                    elts.extend(b);
-                    Ok(Some(like(ExprKind::Tuple(elts), &a)))
-                })()
-            });
-            alt!(p, {
-                (|| {
-                    let a = m!(p.star_expression());
-                    m!(p.tok(","));
-                    Ok(Some(like(ExprKind::Tuple(vec![a.clone()]), &a)))
-                })()
-            });
-            p.star_expression()
-        })
-    }
-
-    fn star_expression(&mut self) -> PResult<ExprRef> {
-        self.memoized(Rule::StarExpression, |p| {
-            alt!(p, p.starred_bitwise_or());
-            p.expression()
-        })
-    }
-
-    /// '*' bitwise_or
-    fn starred_bitwise_or(&mut self) -> PResult<ExprRef> {
-        let star = m!(self.tok("*"));
-        let a = m!(self.bitwise_or());
-        Ok(Some(node(
-            ExprKind::Starred(a),
-            self.line(star),
-            self.tokens[star].col_offset,
-        )))
-    }
-
-    fn star_named_expressions(&mut self) -> PResult<Vec<ExprRef>> {
-        self.rule(|p| {
-            let a = m!(p.gather(",", |p| p.star_named_expression()));
-            p.tok(",")?;
-            Ok(Some(a))
-        })
-    }
-
-    fn star_named_expression(&mut self) -> PResult<ExprRef> {
-        self.rule(|p| {
-            alt!(p, p.starred_bitwise_or());
-            p.named_expression()
-        })
-    }
-
-    fn assignment_expression(&mut self) -> PResult<ExprRef> {
-        self.rule(|p| {
-            let mark = p.mark;
-            let a = m!(p.name_token());
-            if p.tok(":=")?.is_none() {
-                p.mark = mark;
-                return Ok(None);
-            }
-            match p.expression()? {
-                Some(_) => Ok(Some(like(ExprKind::NamedExpr, &a))),
-                None => {
-                    p.mark = mark;
-                    Ok(None)
-                }
-            }
-        })
-    }
-
-    fn named_expression(&mut self) -> PResult<ExprRef> {
-        self.rule(|p| {
-            alt!(p, p.assignment_expression());
-            if p.call_invalid_rules {
-                alt!(p, p.invalid_named_expression());
-            }
-            let a = m!(p.expression());
-            if p.look_tok(":=")? {
-                return Ok(None);
-            }
-            Ok(Some(a))
-        })
-    }
-
-    fn disjunction(&mut self) -> PResult<ExprRef> {
-        self.memoized(Rule::Disjunction, |p| {
-            alt!(p, {
-                (|| {
-                    let a = m!(p.conjunction());
-                    let b = m!(p.loop1(|p| {
-                        p.group(|p| {
-                            m!(p.tok("or"));
-                            p.conjunction()
-                        })
-                    }));
-                    let mut values = vec![a.clone()];
-                    values.extend(b);
-                    Ok(Some(like(
-                        ExprKind::BoolOp {
-                            op: BoolOperator::Or,
-                            values,
-                        },
-                        &a,
-                    )))
-                })()
-            });
-            p.conjunction()
-        })
-    }
-
-    fn conjunction(&mut self) -> PResult<ExprRef> {
-        self.memoized(Rule::Conjunction, |p| {
-            alt!(p, {
-                (|| {
-                    let a = m!(p.inversion());
-                    let b = m!(p.loop1(|p| {
-                        p.group(|p| {
-                            m!(p.tok("and"));
-                            p.inversion()
-                        })
-                    }));
-                    let mut values = vec![a.clone()];
-                    values.extend(b);
-                    Ok(Some(like(
-                        ExprKind::BoolOp {
-                            op: BoolOperator::And,
-                            values,
-                        },
-                        &a,
-                    )))
-                })()
-            });
-            p.inversion()
-        })
-    }
-
-    fn inversion(&mut self) -> PResult<ExprRef> {
-        self.memoized(Rule::Inversion, |p| {
-            alt!(p, {
-                (|| {
-                    let not = m!(p.tok("not"));
-                    let a = m!(p.inversion());
-                    Ok(Some(node(
-                        ExprKind::UnaryOp {
-                            op: UnaryOperator::Not,
-                            operand: a,
-                        },
-                        p.line(not),
-                        p.tokens[not].col_offset,
-                    )))
-                })()
-            });
-            p.comparison()
-        })
-    }
-
-    fn comparison(&mut self) -> PResult<ExprRef> {
-        self.rule(|p| {
-            alt!(p, {
-                (|| {
-                    let a = m!(p.bitwise_or());
-                    let pairs = m!(p.loop1(|p| p.compare_op_bitwise_or_pair()));
-                    let (ops, comparators) = pairs.into_iter().unzip();
-                    Ok(Some(like(
-                        ExprKind::Compare {
-                            left: a.clone(),
-                            ops,
-                            comparators,
-                        },
-                        &a,
-                    )))
-                })()
-            });
-            p.bitwise_or()
-        })
-    }
-
-    fn compare_op_bitwise_or_pair(&mut self) -> PResult<(CmpOperator, ExprRef)> {
-        self.rule(|p| {
-            let simple: [(&str, CmpOperator); 2] = [("==", CmpOperator::Eq), ("!=", CmpOperator::NotEq)];
-            for (text, op) in simple {
-                alt!(p, p.rule(|p| p.compare_pair(&[text], op)));
-            }
-            let rest: [(&[&str], CmpOperator); 8] = [
-                (&["<="], CmpOperator::LtE),
-                (&["<"], CmpOperator::Lt),
-                (&[">="], CmpOperator::GtE),
-                (&[">"], CmpOperator::Gt),
-                (&["not", "in"], CmpOperator::NotIn),
-                (&["in"], CmpOperator::In),
-                (&["is", "not"], CmpOperator::IsNot),
-                (&["is"], CmpOperator::Is),
-            ];
-            for (texts, op) in rest {
-                alt!(p, p.rule(|p| p.compare_pair(texts, op)));
-            }
-            Ok(None)
-        })
-    }
-
-    fn compare_pair(&mut self, texts: &[&str], op: CmpOperator) -> PResult<(CmpOperator, ExprRef)> {
-        let mark = self.mark;
-        for text in texts {
-            if self.tok(text)?.is_none() {
-                self.mark = mark;
-                return Ok(None);
-            }
-        }
-        match self.bitwise_or()? {
-            Some(a) => Ok(Some((op, a))),
-            None => {
-                self.mark = mark;
-                Ok(None)
-            }
-        }
-    }
-
-    /// One alternative `left operator right` of a rule that grows to the left.
-    fn binary(
-        &mut self,
-        left: fn(&mut Self) -> PResult<ExprRef>,
-        text: &str,
-        op: BinOperator,
-        right: fn(&mut Self) -> PResult<ExprRef>,
-    ) -> PResult<ExprRef> {
-        let a = m!(left(self));
-        m!(self.tok(text));
-        let b = m!(right(self));
-        Ok(Some(like(
-            ExprKind::BinOp {
-                left: a.clone(),
-                op,
-                right: b,
-            },
-            &a,
-        )))
-    }
-
-    fn bitwise_or(&mut self) -> PResult<ExprRef> {
-        self.left_recursive(Rule::BitwiseOr, |p| {
-            alt!(
-                p,
-                p.binary(Self::bitwise_or, "|", BinOperator::BitOr, Self::bitwise_xor)
-            );
-            p.bitwise_xor()
-        })
-    }
-
-    fn bitwise_xor(&mut self) -> PResult<ExprRef> {
-        self.left_recursive(Rule::BitwiseXor, |p| {
-            alt!(
-                p,
-                p.binary(Self::bitwise_xor, "^", BinOperator::BitXor, Self::bitwise_and)
-            );
-            p.bitwise_and()
-        })
-    }
-
-    fn bitwise_and(&mut self) -> PResult<ExprRef> {
-        self.left_recursive(Rule::BitwiseAnd, |p| {
-            alt!(
-                p,
-                p.binary(Self::bitwise_and, "&", BinOperator::BitAnd, Self::shift_expr)
-            );
-            p.shift_expr()
-        })
-    }
-
-    fn shift_expr(&mut self) -> PResult<ExprRef> {
-        self.left_recursive(Rule::ShiftExpr, |p| {
-            alt!(p, p.binary(Self::shift_expr, "<<", BinOperator::LShift, Self::sum));
-            alt!(p, p.binary(Self::shift_expr, ">>", BinOperator::RShift, Self::sum));
-            p.sum()
-        })
-    }
-
-    fn sum(&mut self) -> PResult<ExprRef> {
-        self.left_recursive(Rule::Sum, |p| {
-            alt!(p, p.binary(Self::sum, "+", BinOperator::Add, Self::term));
-            alt!(p, p.binary(Self::sum, "-", BinOperator::Sub, Self::term));
-            p.term()
-        })
-    }
-
-    fn term(&mut self) -> PResult<ExprRef> {
-        self.left_recursive(Rule::Term, |p| {
-            alt!(p, p.binary(Self::term, "*", BinOperator::Mult, Self::factor));
-            alt!(p, p.binary(Self::term, "/", BinOperator::Div, Self::factor));
-            alt!(p, p.binary(Self::term, "//", BinOperator::FloorDiv, Self::factor));
-            alt!(p, p.binary(Self::term, "%", BinOperator::Mod, Self::factor));
-            alt!(p, p.binary(Self::term, "@", BinOperator::MatMult, Self::factor));
-            p.factor()
-        })
-    }
-
-    fn factor(&mut self) -> PResult<ExprRef> {
-        self.memoized(Rule::Factor, |p| {
-            let unary: [(&str, UnaryOperator); 3] = [
-                ("+", UnaryOperator::UAdd),
-                ("-", UnaryOperator::USub),
-                ("~", UnaryOperator::Invert),
-            ];
-            for (text, op) in unary {
-                alt!(p, {
-                    (|| {
-                        let sign = m!(p.tok(text));
-                        let a = m!(p.factor());
-                        Ok(Some(node(
-                            ExprKind::UnaryOp { op, operand: a },
-                            p.line(sign),
-                            p.tokens[sign].col_offset,
-                        )))
-                    })()
-                });
-            }
-            p.power()
-        })
-    }
-
-    fn power(&mut self) -> PResult<ExprRef> {
-        self.rule(|p| {
-            alt!(p, p.binary(Self::await_primary, "**", BinOperator::Pow, Self::factor));
-            p.await_primary()
-        })
-    }
-
-    fn await_primary(&mut self) -> PResult<ExprRef> {
-        self.memoized(Rule::AwaitPrimary, |p| {
-            alt!(p, {
-                (|| {
-                    let start = m!(p.kind(TokenKind::Await));
-                    m!(p.primary());
-                    Ok(Some(node(ExprKind::Await, p.line(start), p.tokens[start].col_offset)))
-                })()
-            });
-            p.primary()
-        })
-    }
-
-    fn primary(&mut self) -> PResult<ExprRef> {
-        self.left_recursive(Rule::Primary, |p| {
-            alt!(p, {
-                (|| {
-                    let a = m!(p.primary());
-                    m!(p.tok("."));
-                    let b = m!(p.name_token());
-                    let attr = match &b.kind {
-                        ExprKind::Name(name) => name.clone(),
-                        _ => String::new(),
-                    };
-                    Ok(Some(like(ExprKind::Attribute { value: a.clone(), attr }, &a)))
-                })()
-            });
-            alt!(p, {
-                (|| {
-                    let a = m!(p.primary());
-                    let b = m!(p.genexp());
-                    Ok(Some(like(
-                        ExprKind::Call {
-                            func: a.clone(),
-                            args: vec![b],
-                            keywords: Vec::new(),
-                        },
-                        &a,
-                    )))
-                })()
-            });
-            alt!(p, {
-                (|| {
-                    let a = m!(p.primary());
-                    m!(p.tok("("));
-                    let b = p.arguments()?;
-                    m!(p.tok(")"));
-                    Ok(Some(call_node(&a, b)))
-                })()
-            });
-            alt!(p, {
-                (|| {
-                    let a = m!(p.primary());
-                    m!(p.tok("["));
-                    m!(p.slices());
-                    m!(p.tok("]"));
-                    Ok(Some(like(ExprKind::Subscript, &a)))
-                })()
-            });
-            p.atom()
-        })
-    }
-
-    fn slices(&mut self) -> PResult<ExprRef> {
-        self.rule(|p| {
-            alt!(p, {
-                (|| {
-                    let a = m!(p.slice());
-                    if p.look_tok(",")? {
-                        return Ok(None);
-                    }
-                    Ok(Some(a))
-                })()
-            });
-            let a = m!(p.gather(",", |p| {
-                p.group(|p| {
-                    alt!(p, p.slice());
-                    p.starred_expression()
-                })
-            }));
-            p.tok(",")?;
-            let first = a[0].clone();
-            Ok(Some(like(ExprKind::Tuple(a), &first)))
-        })
-    }
-
-    fn slice(&mut self) -> PResult<ExprRef> {
-        self.rule(|p| {
-            alt!(p, {
-                (|| {
-                    p.ensure()?;
-                    let (lineno, col_offset) = (p.tokens[p.mark].lineno, p.tokens[p.mark].col_offset);
-                    p.expression()?;
-                    m!(p.tok(":"));
-                    p.expression()?;
-                    p.group(|p| {
-                        m!(p.tok(":"));
-                        p.expression()?;
-                        Ok(Some(()))
-                    })?;
-                    Ok(Some(node(ExprKind::Slice, lineno, col_offset)))
-                })()
-            });
-            p.named_expression()
-        })
-    }
-
-    fn atom(&mut self) -> PResult<ExprRef> {
-        self.rule(|p| {
-            alt!(p, p.name_token());
-            let constants: [(&str, Constant); 3] = [
-                ("True", Constant::Bool(true)),
-                ("False", Constant::Bool(false)),
-                ("None", Constant::None),
-            ];
-            for (text, constant) in constants {
-                alt!(p, {
-                    (|| {
-                        let index = m!(p.tok(text));
-                        Ok(Some(node(
-                            ExprKind::Constant(constant),
-                            p.line(index),
-                            p.tokens[index].col_offset,
-                        )))
-                    })()
-                });
-            }
-            alt!(p, {
-                (|| {
-                    let string_follows = p.look(|p| {
-                        p.group(|p| {
-                            alt!(p, p.kind(TokenKind::String));
-                            p.kind(TokenKind::FStringStart)
-                        })
-                    })?;
-                    if !string_follows {
-                        return Ok(None);
-                    }
-                    p.strings()
-                })()
-            });
-            alt!(p, p.number_token());
-            alt!(p, {
-                (|| {
-                    if !p.look_tok("(")? {
-                        return Ok(None);
-                    }
-                    p.group(|p| {
-                        alt!(p, p.tuple());
-                        alt!(p, p.group_rule());
-                        p.genexp()
-                    })
-                })()
-            });
-            alt!(p, {
-                (|| {
-                    if !p.look_tok("[")? {
-                        return Ok(None);
-                    }
-                    p.group(|p| {
-                        alt!(p, p.list());
-                        p.listcomp()
-                    })
-                })()
-            });
-            alt!(p, {
-                (|| {
-                    if !p.look_tok("{")? {
-                        return Ok(None);
-                    }
-                    p.group(|p| {
-                        alt!(p, p.dict());
-                        alt!(p, p.set());
-                        alt!(p, p.dictcomp());
-                        p.setcomp()
-                    })
-                })()
-            });
-            let index = m!(p.tok("..."));
-            Ok(Some(node(
-                ExprKind::Constant(Constant::Ellipsis),
-                p.line(index),
-                p.tokens[index].col_offset,
-            )))
-        })
-    }
-
-    fn group_rule(&mut self) -> PResult<ExprRef> {
-        self.rule(|p| {
-            alt!(p, {
-                (|| {
-                    m!(p.tok("("));
-                    let a = m!(p.group(|p| {
-                        alt!(p, p.yield_expr());
-                        p.named_expression()
-                    }));
-                    m!(p.tok(")"));
-                    Ok(Some(a))
-                })()
-            });
-            if p.call_invalid_rules {
-                alt!(p, p.invalid_group());
-            }
-            Ok(None)
-        })
-    }
-
-    fn lambdef(&mut self) -> PResult<ExprRef> {
-        self.rule(|p| {
-            let start = m!(p.tok("lambda"));
-            p.lambda_params()?;
-            m!(p.tok(":"));
-            m!(p.expression());
-            Ok(Some(node(ExprKind::Lambda, p.line(start), p.tokens[start].col_offset)))
-        })
-    }
-
-    fn lambda_params(&mut self) -> PResult<()> {
-        self.rule(|p| {
-            if p.call_invalid_rules {
-                alt!(p, p.invalid_lambda_parameters());
-            }
-            p.lambda_parameters()
-        })
-    }
-
-    fn lambda_parameters(&mut self) -> PResult<()> {
-        self.rule(|p| {
-            alt!(p, {
-                (|| {
-                    m!(p.lambda_slash_no_default());
-                    p.loop0(|p| p.lambda_param_no_default())?;
-                    p.loop0(|p| p.lambda_param_with_default())?;
-                    p.lambda_star_etc()?;
-                    Ok(Some(()))
-                })()
-            });
-            alt!(p, {
-                (|| {
-                    m!(p.lambda_slash_with_default());
-                    p.loop0(|p| p.lambda_param_with_default())?;
-                    p.lambda_star_etc()?;
-                    Ok(Some(()))
-                })()
-            });
-            alt!(p, {
-                (|| {
-                    m!(p.loop1(|p| p.lambda_param_no_default()));
-                    p.loop0(|p| p.lambda_param_with_default())?;
-                    p.lambda_star_etc()?;
-                    Ok(Some(()))
-                })()
-            });
-            alt!(p, {
-                (|| {
-                    m!(p.loop1(|p| p.lambda_param_with_default()));
-                    p.lambda_star_etc()?;
-                    Ok(Some(()))
-                })()
-            });
-            p.lambda_star_etc()
-        })
-    }
-
-    fn lambda_slash_no_default(&mut self) -> PResult<()> {
-        self.rule(|p| {
-            alt!(p, {
-                (|| {
-                    m!(p.loop1(|p| p.lambda_param_no_default()));
-                    m!(p.tok("/"));
-                    m!(p.tok(","));
-                    Ok(Some(()))
-                })()
-            });
-            m!(p.loop1(|p| p.lambda_param_no_default()));
-            m!(p.tok("/"));
-            if !p.look_tok(":")? {
-                return Ok(None);
-            }
-            Ok(Some(()))
-        })
-    }
-
-    fn lambda_slash_with_default(&mut self) -> PResult<()> {
-        self.rule(|p| {
-            alt!(p, {
-                (|| {
-                    p.loop0(|p| p.lambda_param_no_default())?;
-                    m!(p.loop1(|p| p.lambda_param_with_default()));
-                    m!(p.tok("/"));
-                    m!(p.tok(","));
-                    Ok(Some(()))
-                })()
-            });
-            p.loop0(|p| p.lambda_param_no_default())?;
-            m!(p.loop1(|p| p.lambda_param_with_default()));
-            m!(p.tok("/"));
-            if !p.look_tok(":")? {
-                return Ok(None);
-            }
-            Ok(Some(()))
-        })
-    }
-
-    fn lambda_star_etc(&mut self) -> PResult<()> {
-        self.rule(|p| {
-            if p.call_invalid_rules {
-                alt!(p, p.invalid_lambda_star_etc());
-            }
-            alt!(p, {
-                (|| {
-                    m!(p.tok("*"));
-                    m!(p.lambda_param_no_default());
-                    p.loop0(|p| p.lambda_param_maybe_default())?;
-                    p.lambda_kwds()?;
-                    Ok(Some(()))
-                })()
-            });
-            alt!(p, {
-                (|| {
-                    m!(p.tok("*"));
-                    m!(p.tok(","));
-                    m!(p.loop1(|p| p.lambda_param_maybe_default()));
-                    p.lambda_kwds()?;
-                    Ok(Some(()))
-                })()
-            });
-            p.lambda_kwds()
-        })
-    }
-
-    fn lambda_kwds(&mut self) -> PResult<()> {
-        self.rule(|p| {
-            if p.call_invalid_rules {
-                alt!(p, p.invalid_lambda_kwds());
-            }
-            m!(p.tok("**"));
-            m!(p.lambda_param_no_default());
-            Ok(Some(()))
-        })
-    }
-
-    fn lambda_param_no_default(&mut self) -> PResult<ExprRef> {
-        self.rule(|p| {
-            alt!(p, {
-                (|| {
-                    let a = m!(p.lambda_param());
-                    m!(p.tok(","));
-                    Ok(Some(a))
-                })()
-            });
-            let a = m!(p.lambda_param());
-            if !p.look_tok(":")? {
-                return Ok(None);
-            }
-            Ok(Some(a))
-        })
-    }
-
-    fn lambda_param_with_default(&mut self) -> PResult<()> {
-        self.rule(|p| {
-            alt!(p, {
-                (|| {
-                    m!(p.lambda_param());
-                    m!(p.default());
-                    m!(p.tok(","));
-                    Ok(Some(()))
-                })()
-            });
-            m!(p.lambda_param());
-            m!(p.default());
-            if !p.look_tok(":")? {
-                return Ok(None);
-            }
-            Ok(Some(()))
-        })
-    }
-
-    fn lambda_param_maybe_default(&mut self) -> PResult<()> {
-        self.rule(|p| {
-            alt!(p, {
-                (|| {
-                    m!(p.lambda_param());
-                    p.default()?;
-                    m!(p.tok(","));
-                    Ok(Some(()))
-                })()
-            });
-            m!(p.lambda_param());
-            p.default()?;
-            if !p.look_tok(":")? {
-                return Ok(None);
-            }
-            Ok(Some(()))
-        })
-    }
-
-    fn lambda_param(&mut self) -> PResult<ExprRef> {
-        self.rule(|p| p.name_token())
-    }
-
-    fn default(&mut self) -> PResult<()> {
-        self.rule(|p| {
-            alt!(p, {
-                (|| {
-                    m!(p.tok("="));
-                    m!(p.expression());
-                    Ok(Some(()))
-                })()
-            });
-            if p.call_invalid_rules {
-                alt!(p, p.invalid_default());
-            }
-            Ok(None)
-        })
-    }
-
-    // Literals
-
-    fn fstring_middle(&mut self) -> PResult<FStringPart> {
-        self.rule(|p| {
-            alt!(p, {
-                (|| {
-                    m!(p.fstring_replacement_field());
-                    Ok(Some(FStringPart::Field))
-                })()
-            });
-            let index = m!(p.kind(TokenKind::FStringMiddle));
-            Ok(Some(FStringPart::Text(p.tokens[index].text.clone())))
-        })
-    }
-
-    fn fstring_replacement_field(&mut self) -> PResult<()> {
-        self.rule(|p| {
-            alt!(p, {
-                (|| {
-                    m!(p.tok("{"));
-                    m!(p.group(|p| {
-                        alt!(p, p.yield_expr());
-                        p.star_expressions()
-                    }));
-                    p.tok("=")?;
-                    let conversion = p.fstring_conversion()?;
-                    p.fstring_full_format_spec()?;
-                    m!(p.tok("}"));
-                    if let Some(conversion) = conversion {
-                        if let ExprKind::Name(name) = &conversion.kind {
-                            if name.chars().count() > 1 || !matches!(name.as_str(), "s" | "r" | "a") {
-                                let message = format!(
-                                    "f-string: invalid conversion character {}: expected 's', 'r', or 'a'",
-                                    awsd_base::pyfmt::str_repr(name)
-                                );
-                                return Err(p.raise_at("SyntaxError", message, conversion.lineno));
-                            }
-                        }
-                    }
-                    Ok(Some(()))
-                })()
-            });
-            if p.call_invalid_rules {
-                alt!(p, p.invalid_replacement_field());
-            }
-            Ok(None)
-        })
-    }
-
-    fn fstring_conversion(&mut self) -> PResult<ExprRef> {
-        self.rule(|p| {
-            let mark = p.mark;
-            let bang = m!(p.tok("!"));
-            let Some(conv) = p.name_token()? else {
-                p.mark = mark;
-                return Ok(None);
-            };
-            let token = &p.tokens[bang];
-            if token.lineno != conv.lineno || token.end_col_offset != conv.col_offset {
-                let lineno = token.lineno;
-                return Err(p.raise_at(
-                    "SyntaxError",
-                    "f-string: conversion type must come right after the exclamanation mark",
-                    lineno,
-                ));
-            }
-            Ok(Some(conv))
-        })
-    }
-
-    fn fstring_full_format_spec(&mut self) -> PResult<()> {
-        self.rule(|p| {
-            m!(p.tok(":"));
-            p.loop0(|p| p.fstring_format_spec())?;
-            Ok(Some(()))
-        })
-    }
-
-    fn fstring_format_spec(&mut self) -> PResult<()> {
-        self.rule(|p| {
-            alt!(p, {
-                (|| {
-                    let index = m!(p.kind(TokenKind::FStringMiddle));
-                    let text = p.tokens[index].text.clone();
-                    match strings::decode_string(false, &text) {
-                        Ok(_) => Ok(Some(())),
-                        Err(error) => Err(p.raise_decode_error(error, false)),
-                    }
-                })()
-            });
-            p.fstring_replacement_field()
-        })
-    }
-
-    fn fstring(&mut self) -> PResult<ExprRef> {
-        self.rule(|p| {
-            let start = m!(p.kind(TokenKind::FStringStart));
-            let parts = p.loop0(|p| p.fstring_middle())?;
-            m!(p.kind(TokenKind::FStringEnd));
-            let is_raw = p.tokens[start].text.contains(['r', 'R']);
-            for part in parts {
-                if let FStringPart::Text(text) = part {
-                    let raw = is_raw || !text.contains('\\');
-                    if let Err(error) = strings::decode_string(raw, &text) {
-                        return Err(p.raise_decode_error(error, true));
-                    }
-                }
-            }
-            Ok(Some(node(
-                ExprKind::JoinedStr,
-                p.line(start),
-                p.tokens[start].col_offset,
-            )))
-        })
-    }
-
-    /// The error of a literal whose text cannot be decoded; *wrapped* where the parser reports it as a syntax
-    /// error, bare where the error of the decoder leaves the parser as it is.
-    fn raise_decode_error(&mut self, error: StringError, wrapped: bool) -> Raised {
-        match error {
-            StringError::Unicode(message) if wrapped => self.raise_syntax(format!("(unicode error) {message}")),
-            StringError::Unicode(message) => self.raise("UnicodeDecodeError", message),
-            StringError::Value(message) if wrapped => self.raise_syntax(format!("(value error) {message}")),
-            StringError::Value(message) => self.raise("ValueError", message),
-            StringError::Syntax(message) => self.raise_syntax(message),
-            StringError::Unsupported(message) => self.raise("ValueError", message),
-        }
-    }
-
-    fn string(&mut self) -> PResult<ExprRef> {
-        self.rule(|p| {
-            let index = m!(p.kind(TokenKind::String));
-            let (lineno, col_offset) = (p.tokens[index].lineno, p.tokens[index].col_offset);
-            let text = p.tokens[index].text.clone();
-            match strings::parse_string(&text) {
-                Ok(constant) => Ok(Some(node(ExprKind::Constant(constant), lineno, col_offset))),
-                Err(StringError::Syntax(message)) => Err(p.raise_at("SyntaxError", message, lineno)),
-                Err(error) => Err(p.raise_decode_error(error, true)),
-            }
-        })
-    }
-
-    fn strings(&mut self) -> PResult<ExprRef> {
-        self.rule(|p| {
-            p.ensure()?;
-            if let Some((Memo::Expr(value), end)) = p.memo.get(&(p.mark, Rule::Strings)) {
-                let (value, end) = (value.clone(), *end);
-                p.mark = end;
-                return Ok(value);
-            }
-            let start = p.mark;
-            let parts = p.loop1(|p| {
-                p.group(|p| {
-                    alt!(p, p.fstring());
-                    p.string()
-                })
-            })?;
-            let value = match parts {
-                None => None,
-                Some(parts) => Some(p.concatenate_strings(parts)?),
-            };
-            if value.is_none() {
-                p.mark = start;
-            }
-            p.memo
-                .insert((start, Rule::Strings), (Memo::Expr(value.clone()), p.mark));
-            Ok(value)
-        })
-    }
-
-    fn concatenate_strings(&mut self, parts: Vec<ExprRef>) -> Result<ExprRef, Raised> {
-        let first = parts[0].clone();
-        let mut fstring_found = false;
-        let mut unicode_found = false;
-        let mut bytes_found = false;
-        for part in &parts {
-            match &part.kind {
-                ExprKind::Constant(Constant::Bytes(_)) => bytes_found = true,
-                ExprKind::Constant(_) => unicode_found = true,
-                _ => fstring_found = true,
-            }
-        }
-        if (unicode_found || fstring_found) && bytes_found {
-            return Err(self.raise_syntax("cannot mix bytes and nonbytes literals"));
-        }
-        if bytes_found {
-            let mut joined = Vec::new();
-            for part in &parts {
-                if let ExprKind::Constant(Constant::Bytes(bytes)) = &part.kind {
-                    joined.extend_from_slice(bytes);
-                }
-            }
-            return Ok(like(ExprKind::Constant(Constant::Bytes(joined)), &first));
-        }
-        if fstring_found {
-            return Ok(like(ExprKind::JoinedStr, &first));
-        }
-        if parts.len() == 1 {
+    /// The whole text: Python reads its first expression three rules deep, the ones after a comma five.
+    fn expressions(&mut self) -> PyResult<Expr> {
+        let first = self.expression(3)?;
+        if !self.at(",") {
             return Ok(first);
         }
-        let mut joined = String::new();
-        for part in &parts {
-            if let ExprKind::Constant(Constant::Str(text)) = &part.kind {
-                joined.push_str(text);
+        let mut elts = vec![first];
+        while self.take(",")? {
+            if matches!(self.token, Token::Newline | Token::End) {
+                // After a last comma Python looks for one more expression.
+                self.reach(5 + MISSING)?;
+                break;
             }
+            elts.push(self.expression(5)?);
         }
-        Ok(like(ExprKind::Constant(Constant::Str(joined)), &first))
+        Ok(node(ExprKind::Tuple(elts)))
     }
 
-    fn list(&mut self) -> PResult<ExprRef> {
-        self.rule(|p| {
-            let open = m!(p.tok("["));
-            let a = p.star_named_expressions()?;
-            m!(p.tok("]"));
-            Ok(Some(node(
-                ExprKind::List(a.unwrap_or_default()),
-                p.line(open),
-                p.tokens[open].col_offset,
-            )))
-        })
-    }
-
-    fn tuple(&mut self) -> PResult<ExprRef> {
-        self.rule(|p| {
-            let open = m!(p.tok("("));
-            let a = p.group(|p| {
-                let y = m!(p.star_named_expression());
-                m!(p.tok(","));
-                let z = p.star_named_expressions()?;
-                let mut elts = vec![y];
-                elts.extend(z.unwrap_or_default());
-                Ok(Some(elts))
-            })?;
-            m!(p.tok(")"));
-            Ok(Some(node(
-                ExprKind::Tuple(a.unwrap_or_default()),
-                p.line(open),
-                p.tokens[open].col_offset,
-            )))
-        })
-    }
-
-    fn set(&mut self) -> PResult<ExprRef> {
-        self.rule(|p| {
-            let open = m!(p.tok("{"));
-            m!(p.star_named_expressions());
-            m!(p.tok("}"));
-            Ok(Some(node(ExprKind::Set, p.line(open), p.tokens[open].col_offset)))
-        })
-    }
-
-    fn dict(&mut self) -> PResult<ExprRef> {
-        self.rule(|p| {
-            alt!(p, {
-                (|| {
-                    let open = m!(p.tok("{"));
-                    p.double_starred_kvpairs()?;
-                    m!(p.tok("}"));
-                    Ok(Some(node(ExprKind::Dict, p.line(open), p.tokens[open].col_offset)))
-                })()
+    fn expression(&mut self, mut depth: u32) -> PyResult<Expr> {
+        // `a if b else c if d else e` nests to the right: the conditions wait for what follows them.
+        let mut open = Vec::new();
+        let mut value = loop {
+            let body = self.disjunction(depth + 1)?;
+            if !self.take("if")? {
+                break body;
+            }
+            let test = self.disjunction(depth + 1)?;
+            self.expect("else")?;
+            open.push((test, body));
+            depth += 1;
+        };
+        while let Some((test, body)) = open.pop() {
+            value = node(ExprKind::IfExp {
+                test: Box::new(test),
+                body: Box::new(body),
+                orelse: Box::new(value),
             });
-            // The rule of the errors stands inside an alternative: it is tried on every pass.
-            alt!(p, {
-                (|| {
-                    let open = m!(p.tok("{"));
-                    m!(p.invalid_double_starred_kvpairs());
-                    m!(p.tok("}"));
-                    Ok(Some(node(ExprKind::Dict, p.line(open), p.tokens[open].col_offset)))
-                })()
-            });
-            Ok(None)
-        })
+        }
+        Ok(value)
     }
 
-    fn double_starred_kvpairs(&mut self) -> PResult<()> {
-        self.rule(|p| {
-            m!(p.gather(",", |p| p.double_starred_kvpair()));
-            p.tok(",")?;
-            Ok(Some(()))
-        })
+    /// The operands after an `or`, and after an `and` below, are read two rules deeper than the first.
+    fn disjunction(&mut self, depth: u32) -> PyResult<Expr> {
+        let first = self.conjunction(depth + 1)?;
+        if !self.at("or") {
+            return Ok(first);
+        }
+        let mut values = vec![first];
+        while self.take("or")? {
+            values.push(self.conjunction(depth + 3)?);
+        }
+        Ok(node(ExprKind::BoolOp {
+            op: BoolOperator::Or,
+            values,
+        }))
     }
 
-    fn double_starred_kvpair(&mut self) -> PResult<()> {
-        self.rule(|p| {
-            alt!(p, {
-                (|| {
-                    m!(p.tok("**"));
-                    m!(p.bitwise_or());
-                    Ok(Some(()))
-                })()
-            });
-            m!(p.kvpair());
-            Ok(Some(()))
-        })
+    fn conjunction(&mut self, depth: u32) -> PyResult<Expr> {
+        let first = self.inversion(depth + 1)?;
+        if !self.at("and") {
+            return Ok(first);
+        }
+        let mut values = vec![first];
+        while self.take("and")? {
+            values.push(self.inversion(depth + 3)?);
+        }
+        Ok(node(ExprKind::BoolOp {
+            op: BoolOperator::And,
+            values,
+        }))
     }
 
-    fn kvpair(&mut self) -> PResult<ExprRef> {
-        self.rule(|p| {
-            let a = m!(p.expression());
-            m!(p.tok(":"));
-            m!(p.expression());
-            Ok(Some(a))
-        })
+    fn inversion(&mut self, depth: u32) -> PyResult<Expr> {
+        let mut negations = 0;
+        while self.take("not")? {
+            negations += 1;
+        }
+        let mut value = self.comparison(depth + negations + 1)?;
+        for _ in 0..negations {
+            value = unary(UnaryOperator::Not, value);
+        }
+        Ok(value)
     }
 
-    // Comprehensions and generators
-
-    fn for_if_clauses(&mut self) -> PResult<Vec<Comprehension>> {
-        self.rule(|p| p.loop1(|p| p.for_if_clause()))
-    }
-
-    fn for_if_clause(&mut self) -> PResult<Comprehension> {
-        self.rule(|p| {
-            for is_async in [true, false] {
-                let mark = p.mark;
-                let mut cut = false;
-                let attempt: PResult<Comprehension> = (|| {
-                    if is_async {
-                        m!(p.kind(TokenKind::Async));
-                    }
-                    m!(p.tok("for"));
-                    m!(p.star_targets());
-                    m!(p.tok("in"));
-                    cut = true;
-                    m!(p.disjunction());
-                    p.loop0(|p| {
-                        p.group(|p| {
-                            m!(p.tok("if"));
-                            p.disjunction()
-                        })
-                    })?;
-                    Ok(Some(Comprehension))
-                })();
-                match attempt? {
-                    Some(value) => return Ok(Some(value)),
-                    None => {
-                        p.mark = mark;
-                        if cut {
-                            return Ok(None);
-                        }
-                    }
+    /// Between a comparison and a sum lie the rules of the operators `|`, `^`, `&`, `<<` and `>>`; the
+    /// operands after a comparison operator are read three rules deeper than the first.
+    fn comparison(&mut self, depth: u32) -> PyResult<Expr> {
+        let left = self.sum(depth + 9)?;
+        let mut ops = Vec::new();
+        let mut comparators = Vec::new();
+        loop {
+            let op = match self.token {
+                Token::Op("==") => CmpOperator::Eq,
+                Token::Op("!=") => CmpOperator::NotEq,
+                Token::Op("<") => CmpOperator::Lt,
+                Token::Op("<=") => CmpOperator::LtE,
+                Token::Op(">") => CmpOperator::Gt,
+                Token::Op(">=") => CmpOperator::GtE,
+                Token::Op("in") => return Err(unsupported_comparison("In")),
+                Token::Op("is") => {
+                    self.advance()?;
+                    return Err(unsupported_comparison(if self.at("not") { "IsNot" } else { "Is" }));
                 }
-            }
-            if p.call_invalid_rules {
-                alt!(p, p.invalid_for_target());
-            }
-            Ok(None)
-        })
-    }
-
-    fn listcomp(&mut self) -> PResult<ExprRef> {
-        self.rule(|p| {
-            alt!(p, {
-                (|| {
-                    let open = m!(p.tok("["));
-                    m!(p.named_expression());
-                    m!(p.for_if_clauses());
-                    m!(p.tok("]"));
-                    Ok(Some(node(ExprKind::ListComp, p.line(open), p.tokens[open].col_offset)))
-                })()
-            });
-            if p.call_invalid_rules {
-                alt!(p, p.invalid_comprehension());
-            }
-            Ok(None)
-        })
-    }
-
-    fn setcomp(&mut self) -> PResult<ExprRef> {
-        self.rule(|p| {
-            alt!(p, {
-                (|| {
-                    let open = m!(p.tok("{"));
-                    m!(p.named_expression());
-                    m!(p.for_if_clauses());
-                    m!(p.tok("}"));
-                    Ok(Some(node(ExprKind::SetComp, p.line(open), p.tokens[open].col_offset)))
-                })()
-            });
-            if p.call_invalid_rules {
-                alt!(p, p.invalid_comprehension());
-            }
-            Ok(None)
-        })
-    }
-
-    fn genexp(&mut self) -> PResult<ExprRef> {
-        self.rule(|p| {
-            alt!(p, {
-                (|| {
-                    let open = m!(p.tok("("));
-                    m!(p.group(|p| p.assignment_or_expression()));
-                    m!(p.for_if_clauses());
-                    m!(p.tok(")"));
-                    Ok(Some(node(
-                        ExprKind::GeneratorExp,
-                        p.line(open),
-                        p.tokens[open].col_offset,
-                    )))
-                })()
-            });
-            if p.call_invalid_rules {
-                alt!(p, p.invalid_comprehension());
-            }
-            Ok(None)
-        })
-    }
-
-    /// assignment_expression | expression !':='
-    fn assignment_or_expression(&mut self) -> PResult<ExprRef> {
-        alt!(self, self.assignment_expression());
-        let a = m!(self.expression());
-        if self.look_tok(":=")? {
-            return Ok(None);
+                Token::Op("not") => {
+                    self.advance()?;
+                    return Err(if self.at("in") {
+                        unsupported_comparison("NotIn")
+                    } else {
+                        self.unexpected()
+                    });
+                }
+                _ => break,
+            };
+            self.advance()?;
+            ops.push(op);
+            comparators.push(self.sum(depth + 12)?);
         }
-        Ok(Some(a))
+        if ops.is_empty() {
+            return Ok(left);
+        }
+        Ok(node(ExprKind::Compare {
+            left: Box::new(left),
+            ops,
+            comparators,
+        }))
     }
 
-    fn dictcomp(&mut self) -> PResult<ExprRef> {
-        self.rule(|p| {
-            alt!(p, {
-                (|| {
-                    let open = m!(p.tok("{"));
-                    m!(p.kvpair());
-                    m!(p.for_if_clauses());
-                    m!(p.tok("}"));
-                    Ok(Some(node(ExprKind::DictComp, p.line(open), p.tokens[open].col_offset)))
-                })()
-            });
-            if p.call_invalid_rules {
-                alt!(p, p.invalid_dict_comprehension());
+    fn sum(&mut self, depth: u32) -> PyResult<Expr> {
+        let mut value = self.term(depth + 2)?;
+        loop {
+            let op = match self.token {
+                Token::Op("+") => BinOperator::Add,
+                Token::Op("-") => BinOperator::Sub,
+                _ => return Ok(value),
+            };
+            self.advance()?;
+            value = binary(value, op, self.term(depth + 2)?);
+        }
+    }
+
+    fn term(&mut self, depth: u32) -> PyResult<Expr> {
+        let mut value = self.factor(depth + 2)?;
+        loop {
+            let op = match self.token {
+                Token::Op("*") => BinOperator::Mult,
+                Token::Op("/") => BinOperator::Div,
+                Token::Op("//") => BinOperator::FloorDiv,
+                Token::Op("%") => BinOperator::Mod,
+                _ => return Ok(value),
+            };
+            self.advance()?;
+            value = binary(value, op, self.factor(depth + 2)?);
+        }
+    }
+
+    /// A sign is one rule; the base of a power lies three rules below the factor, its exponent two.
+    fn factor(&mut self, mut depth: u32) -> PyResult<Expr> {
+        // `-a ** -b ** c` nests to the right: the signs and the bases wait for what follows them.
+        let mut open = Vec::new();
+        let mut value = loop {
+            loop {
+                let op = match self.token {
+                    Token::Op("+") => UnaryOperator::UAdd,
+                    Token::Op("-") => UnaryOperator::USub,
+                    _ => break,
+                };
+                self.advance()?;
+                open.push(Prefix::Sign(op));
+                depth += 1;
             }
-            Ok(None)
-        })
+            let base = self.primary(depth + 3)?;
+            if !self.take("**")? {
+                break base;
+            }
+            open.push(Prefix::Base(base));
+            depth += 2;
+        };
+        while let Some(prefix) = open.pop() {
+            value = match prefix {
+                Prefix::Sign(op) => unary(op, value),
+                Prefix::Base(base) => binary(base, BinOperator::Pow, value),
+            };
+        }
+        Ok(value)
     }
 
-    // Function call arguments
-
-    fn arguments(&mut self) -> PResult<CallArgs> {
-        self.rule(|p| {
-            p.ensure()?;
-            if let Some((Memo::Args(value), end)) = p.memo.get(&(p.mark, Rule::Arguments)) {
-                let (value, end) = (value.clone(), *end);
-                p.mark = end;
+    fn primary(&mut self, depth: u32) -> PyResult<Expr> {
+        let mut value = self.atom(depth + 2)?;
+        loop {
+            if self.take(".")? {
+                let Token::Name(attr) = &self.token else {
+                    return Err(self.unexpected());
+                };
+                let attr = attr.clone();
+                self.advance()?;
+                value = node(ExprKind::Attribute {
+                    value: Box::new(value),
+                    attr,
+                });
+            } else if self.take("(")? {
+                value = self.call(value, depth)?;
+            } else {
                 return Ok(value);
             }
-            let start = p.mark;
-            let value = p.arguments_body()?;
-            if value.is_none() {
-                p.mark = start;
-            }
-            p.memo
-                .insert((start, Rule::Arguments), (Memo::Args(value.clone()), p.mark));
-            Ok(value)
-        })
-    }
-
-    fn arguments_body(&mut self) -> PResult<CallArgs> {
-        alt!(self, {
-            (|| {
-                let a = m!(self.args());
-                self.tok(",")?;
-                if !self.look_tok(")")? {
-                    return Ok(None);
-                }
-                Ok(Some(a))
-            })()
-        });
-        if self.call_invalid_rules {
-            alt!(self, {
-                (|| {
-                    m!(self.invalid_arguments());
-                    Ok(None::<CallArgs>)
-                })()
-            });
         }
-        Ok(None)
     }
 
-    /// starred_expression | (assignment_expression | expression !':=') !'='
-    fn positional_argument(&mut self) -> PResult<ExprRef> {
-        self.group(|p| {
-            alt!(p, p.starred_expression());
-            let a = m!(p.group(|p| p.assignment_or_expression()));
-            if p.look_tok("=")? {
-                return Ok(None);
-            }
-            Ok(Some(a))
-        })
-    }
-
-    fn args(&mut self) -> PResult<CallArgs> {
-        self.rule(|p| {
-            alt!(p, {
-                (|| {
-                    let a = m!(p.gather(",", |p| p.positional_argument()));
-                    let b = p.group(|p| {
-                        m!(p.tok(","));
-                        p.kwargs()
-                    })?;
-                    Ok(Some(collect_call_seqs(a, b.unwrap_or_default())))
-                })()
-            });
-            let a = m!(p.kwargs());
-            Ok(Some(collect_call_seqs(Vec::new(), a)))
-        })
-    }
-
-    fn kwargs(&mut self) -> PResult<Vec<KeywordOrStarred>> {
-        self.rule(|p| {
-            alt!(p, {
-                (|| {
-                    let mut a = m!(p.gather(",", |p| p.kwarg_or_starred()));
-                    m!(p.tok(","));
-                    let b = m!(p.gather(",", |p| p.kwarg_or_double_starred()));
-                    a.extend(b);
-                    Ok(Some(a))
-                })()
-            });
-            alt!(p, p.gather(",", |p| p.kwarg_or_starred()));
-            p.gather(",", |p| p.kwarg_or_double_starred())
-        })
-    }
-
-    fn starred_expression(&mut self) -> PResult<ExprRef> {
-        self.rule(|p| {
-            if p.call_invalid_rules {
-                alt!(p, p.invalid_starred_expression());
-            }
-            alt!(p, {
-                (|| {
-                    let star = m!(p.tok("*"));
-                    let a = m!(p.expression());
-                    Ok(Some(node(
-                        ExprKind::Starred(a),
-                        p.line(star),
-                        p.tokens[star].col_offset,
-                    )))
-                })()
-            });
-            m!(p.tok("*"));
-            Err(p.raise_syntax("Invalid star expression"))
-        })
-    }
-
-    /// NAME '=' expression
-    fn keyword_argument(&mut self) -> PResult<KeywordOrStarred> {
-        let a = m!(self.name_token());
-        m!(self.tok("="));
-        let b = m!(self.expression());
-        let arg = match &a.kind {
-            ExprKind::Name(name) => Some(name.clone()),
-            _ => None,
-        };
-        Ok(Some(KeywordOrStarred::Keyword(Keyword { arg, value: b })))
-    }
-
-    fn kwarg_or_starred(&mut self) -> PResult<KeywordOrStarred> {
-        self.rule(|p| {
-            if p.call_invalid_rules {
-                alt!(p, p.invalid_kwarg());
-            }
-            alt!(p, p.keyword_argument());
-            let a = m!(p.starred_expression());
-            Ok(Some(KeywordOrStarred::Starred(a)))
-        })
-    }
-
-    fn kwarg_or_double_starred(&mut self) -> PResult<KeywordOrStarred> {
-        self.rule(|p| {
-            if p.call_invalid_rules {
-                alt!(p, p.invalid_kwarg());
-            }
-            alt!(p, p.keyword_argument());
-            m!(p.tok("**"));
-            let a = m!(p.expression());
-            Ok(Some(KeywordOrStarred::Keyword(Keyword { arg: None, value: a })))
-        })
-    }
-
-    // Assignment targets
-
-    fn star_targets(&mut self) -> PResult<ExprRef> {
-        self.rule(|p| {
-            alt!(p, {
-                (|| {
-                    let a = m!(p.star_target());
-                    if p.look_tok(",")? {
-                        return Ok(None);
-                    }
-                    Ok(Some(a))
-                })()
-            });
-            let a = m!(p.star_target());
-            p.loop0(|p| {
-                p.group(|p| {
-                    m!(p.tok(","));
-                    p.star_target()
-                })
-            })?;
-            p.tok(",")?;
-            Ok(Some(a))
-        })
-    }
-
-    fn star_targets_list_seq(&mut self) -> PResult<()> {
-        self.rule(|p| {
-            m!(p.gather(",", |p| p.star_target()));
-            p.tok(",")?;
-            Ok(Some(()))
-        })
-    }
-
-    fn star_targets_tuple_seq(&mut self) -> PResult<()> {
-        self.rule(|p| {
-            alt!(p, {
-                (|| {
-                    m!(p.star_target());
-                    m!(p.loop1(|p| {
-                        p.group(|p| {
-                            m!(p.tok(","));
-                            p.star_target()
-                        })
-                    }));
-                    p.tok(",")?;
-                    Ok(Some(()))
-                })()
-            });
-            m!(p.star_target());
-            m!(p.tok(","));
-            Ok(Some(()))
-        })
-    }
-
-    fn star_target(&mut self) -> PResult<ExprRef> {
-        self.memoized(Rule::StarTarget, |p| {
-            alt!(p, {
-                (|| {
-                    m!(p.tok("*"));
-                    p.group(|p| {
-                        if p.look_tok("*")? {
-                            return Ok(None);
-                        }
-                        p.star_target()
-                    })
-                })()
-            });
-            p.target_with_star_atom()
-        })
-    }
-
-    fn target_with_star_atom(&mut self) -> PResult<ExprRef> {
-        self.memoized(Rule::TargetWithStarAtom, |p| {
-            alt!(p, {
-                (|| {
-                    let a = m!(p.t_primary());
-                    m!(p.tok("."));
-                    m!(p.name_token());
-                    if p.look(|p| p.t_lookahead())? {
-                        return Ok(None);
-                    }
-                    Ok(Some(a))
-                })()
-            });
-            alt!(p, {
-                (|| {
-                    let a = m!(p.t_primary());
-                    m!(p.tok("["));
-                    m!(p.slices());
-                    m!(p.tok("]"));
-                    if p.look(|p| p.t_lookahead())? {
-                        return Ok(None);
-                    }
-                    Ok(Some(a))
-                })()
-            });
-            p.star_atom()
-        })
-    }
-
-    fn star_atom(&mut self) -> PResult<ExprRef> {
-        self.rule(|p| {
-            alt!(p, p.name_token());
-            alt!(p, {
-                (|| {
-                    m!(p.tok("("));
-                    let a = m!(p.target_with_star_atom());
-                    m!(p.tok(")"));
-                    Ok(Some(a))
-                })()
-            });
-            alt!(p, {
-                (|| {
-                    let open = m!(p.tok("("));
-                    p.star_targets_tuple_seq()?;
-                    m!(p.tok(")"));
-                    Ok(Some(node(
-                        ExprKind::Tuple(Vec::new()),
-                        p.line(open),
-                        p.tokens[open].col_offset,
-                    )))
-                })()
-            });
-            let open = m!(p.tok("["));
-            p.star_targets_list_seq()?;
-            m!(p.tok("]"));
-            Ok(Some(node(
-                ExprKind::List(Vec::new()),
-                p.line(open),
-                p.tokens[open].col_offset,
-            )))
-        })
-    }
-
-    fn t_primary(&mut self) -> PResult<ExprRef> {
-        self.left_recursive(Rule::TPrimary, |p| {
-            alt!(p, {
-                (|| {
-                    let a = m!(p.t_primary());
-                    m!(p.tok("."));
-                    m!(p.name_token());
-                    if !p.look(|p| p.t_lookahead())? {
-                        return Ok(None);
-                    }
-                    Ok(Some(a))
-                })()
-            });
-            alt!(p, {
-                (|| {
-                    let a = m!(p.t_primary());
-                    m!(p.tok("["));
-                    m!(p.slices());
-                    m!(p.tok("]"));
-                    if !p.look(|p| p.t_lookahead())? {
-                        return Ok(None);
-                    }
-                    Ok(Some(a))
-                })()
-            });
-            alt!(p, {
-                (|| {
-                    let a = m!(p.t_primary());
-                    m!(p.genexp());
-                    if !p.look(|p| p.t_lookahead())? {
-                        return Ok(None);
-                    }
-                    Ok(Some(a))
-                })()
-            });
-            alt!(p, {
-                (|| {
-                    let a = m!(p.t_primary());
-                    m!(p.tok("("));
-                    p.arguments()?;
-                    m!(p.tok(")"));
-                    if !p.look(|p| p.t_lookahead())? {
-                        return Ok(None);
-                    }
-                    Ok(Some(a))
-                })()
-            });
-            let a = m!(p.atom());
-            if !p.look(|p| p.t_lookahead())? {
-                return Ok(None);
-            }
-            Ok(Some(a))
-        })
-    }
-
-    fn t_lookahead(&mut self) -> PResult<usize> {
-        self.rule(|p| {
-            alt!(p, p.tok("("));
-            alt!(p, p.tok("["));
-            p.tok(".")
-        })
-    }
-
-    // ---------------------------------------------------------------------------------------------------------
-    // Rules that explain a failure; each returns no match unless it raises
-
-    fn invalid_arguments(&mut self) -> PResult<()> {
-        self.rule(|p| {
-            inv!(p, {
-                (|| {
-                    m!(p.group(|p| {
-                        alt!(p, {
-                            (|| {
-                                m!(p.gather(",", |p| p.positional_argument()));
-                                m!(p.tok(","));
-                                m!(p.kwargs());
-                                Ok(Some(()))
-                            })()
-                        });
-                        m!(p.kwargs());
-                        Ok(Some(()))
-                    }));
-                    let a = m!(p.tok(","));
-                    m!(p.gather(",", |p| {
-                        p.group(|p| {
-                            let s = m!(p.starred_expression());
-                            if p.look_tok("=")? {
-                                return Ok(None);
-                            }
-                            Ok(Some(s))
-                        })
-                    }));
-                    let lineno = p.line(a);
-                    Err(p.raise_at(
-                        "SyntaxError",
-                        "iterable argument unpacking follows keyword argument unpacking",
-                        lineno,
-                    ))
-                })()
-            });
-            inv!(p, {
-                (|| {
-                    let a = m!(p.expression());
-                    m!(p.for_if_clauses());
-                    m!(p.tok(","));
-                    p.group(|p| {
-                        alt!(p, {
-                            (|| {
-                                m!(p.args());
-                                Ok(Some(()))
-                            })()
-                        });
-                        m!(p.expression());
-                        m!(p.for_if_clauses());
-                        Ok(Some(()))
-                    })?;
-                    Err(p.raise_at("SyntaxError", "Generator expression must be parenthesized", a.lineno))
-                })()
-            });
-            inv!(p, {
-                (|| {
-                    let a = m!(p.name_token());
-                    m!(p.tok("="));
-                    m!(p.expression());
-                    m!(p.for_if_clauses());
-                    Err(p.raise_at(
-                        "SyntaxError",
-                        "invalid syntax. Maybe you meant '==' or ':=' instead of '='?",
-                        a.lineno,
-                    ))
-                })()
-            });
-            inv!(p, {
-                (|| {
-                    p.group(|p| {
-                        m!(p.args());
-                        m!(p.tok(","));
-                        Ok(Some(()))
-                    })?;
-                    let a = m!(p.name_token());
-                    m!(p.tok("="));
-                    let follows = p.look(|p| {
-                        p.group(|p| {
-                            alt!(p, p.tok(","));
-                            p.tok(")")
-                        })
-                    })?;
-                    if !follows {
-                        return Ok(None);
-                    }
-                    Err(p.raise_at("SyntaxError", "expected argument value expression", a.lineno))
-                })()
-            });
-            inv!(p, {
-                (|| {
-                    let a = m!(p.args());
-                    m!(p.for_if_clauses());
-                    // A lone argument before the clauses is the generator expression of the call.
-                    if a.args.len() <= 1 {
-                        return Ok(Some(()));
-                    }
-                    let lineno = a.args[a.args.len() - 1].lineno;
-                    Err(p.raise_at("SyntaxError", "Generator expression must be parenthesized", lineno))
-                })()
-            });
-            inv!(p, {
-                (|| {
-                    m!(p.args());
-                    m!(p.tok(","));
-                    let a = m!(p.expression());
-                    m!(p.for_if_clauses());
-                    Err(p.raise_at("SyntaxError", "Generator expression must be parenthesized", a.lineno))
-                })()
-            });
-            inv!(p, {
-                (|| {
-                    let a = m!(p.args());
-                    m!(p.tok(","));
-                    m!(p.args());
-                    let message = if a.keywords.iter().any(|keyword| keyword.arg.is_none()) {
-                        "positional argument follows keyword argument unpacking"
-                    } else {
-                        "positional argument follows keyword argument"
-                    };
-                    Err(p.raise_syntax(message))
-                })()
-            });
-            Ok(None)
-        })
-    }
-
-    fn invalid_kwarg(&mut self) -> PResult<KeywordOrStarred> {
-        self.rule(|p| {
-            inv!(p, {
-                (|| {
-                    let a = m!(p.group(|p| {
-                        alt!(p, p.tok("True"));
-                        alt!(p, p.tok("False"));
-                        p.tok("None")
-                    }));
-                    m!(p.tok("="));
-                    let (text, lineno) = (p.tokens[a].text.clone(), p.line(a));
-                    Err(p.raise_at("SyntaxError", format!("cannot assign to {text}"), lineno))
-                })()
-            });
-            inv!(p, {
-                (|| {
-                    let a = m!(p.name_token());
-                    m!(p.tok("="));
-                    m!(p.expression());
-                    m!(p.for_if_clauses());
-                    Err(p.raise_at(
-                        "SyntaxError",
-                        "invalid syntax. Maybe you meant '==' or ':=' instead of '='?",
-                        a.lineno,
-                    ))
-                })()
-            });
-            inv!(p, {
-                (|| {
-                    let name_assigned = p.look(|p| {
-                        p.group(|p| {
-                            m!(p.name_token());
-                            p.tok("=")
-                        })
-                    })?;
-                    if name_assigned {
-                        return Ok(None);
-                    }
-                    let a = m!(p.expression());
-                    m!(p.tok("="));
-                    Err(p.raise_at(
-                        "SyntaxError",
-                        "expression cannot contain assignment, perhaps you meant \"==\"?",
-                        a.lineno,
-                    ))
-                })()
-            });
-            inv!(p, {
-                (|| {
-                    let a = m!(p.tok("**"));
-                    m!(p.expression());
-                    m!(p.tok("="));
-                    m!(p.expression());
-                    let lineno = p.line(a);
-                    Err(p.raise_at("SyntaxError", "cannot assign to keyword argument unpacking", lineno))
-                })()
-            });
-            Ok(None)
-        })
-    }
-
-    fn expression_without_invalid(&mut self) -> PResult<ExprRef> {
-        let previous = self.call_invalid_rules;
-        self.call_invalid_rules = false;
-        let result = self.rule(|p| {
-            alt!(p, p.if_expression());
-            alt!(p, p.disjunction());
-            p.lambdef()
-        });
-        self.call_invalid_rules = previous;
-        result
-    }
-
-    fn is_legacy_statement(name: &ExprRef) -> bool {
-        matches!(&name.kind, ExprKind::Name(id) if id == "print" || id == "exec")
-    }
-
-    fn invalid_legacy_expression(&mut self) -> PResult<ExprRef> {
-        self.rule(|p| {
-            inv!(p, {
-                (|| {
-                    let a = m!(p.name_token());
-                    if p.look_tok("(")? {
-                        return Ok(None);
-                    }
-                    m!(p.star_expressions());
-                    if Self::is_legacy_statement(&a) {
-                        let name = match &a.kind {
-                            ExprKind::Name(id) => id.clone(),
-                            _ => String::new(),
-                        };
-                        return Err(p.raise_at(
-                            "SyntaxError",
-                            format!("Missing parentheses in call to '{name}'. Did you mean {name}(...)?"),
-                            a.lineno,
-                        ));
-                    }
-                    Ok(Some(()))
-                })()
-            });
-            Ok(None)
-        })
-    }
-
-    fn invalid_expression(&mut self) -> PResult<ExprRef> {
-        self.rule(|p| {
-            inv!(p, {
-                (|| {
-                    let excluded = p.look(|p| {
-                        p.group(|p| {
-                            alt!(p, {
-                                (|| {
-                                    m!(p.name_token());
-                                    m!(p.kind(TokenKind::String));
-                                    Ok(Some(()))
-                                })()
-                            });
-                            m!(p.soft_keyword());
-                            Ok(Some(()))
-                        })
-                    })?;
-                    if excluded {
-                        return Ok(None);
-                    }
-                    let a = m!(p.disjunction());
-                    m!(p.expression_without_invalid());
-                    if Self::is_legacy_statement(&a) {
-                        return Ok(Some(()));
-                    }
-                    if p.mark == 0 || p.tokens[p.mark - 1].level == 0 {
-                        return Ok(Some(()));
-                    }
-                    Err(p.raise_at("SyntaxError", "invalid syntax. Perhaps you forgot a comma?", a.lineno))
-                })()
-            });
-            inv!(p, {
-                (|| {
-                    let a = m!(p.disjunction());
-                    m!(p.tok("if"));
-                    m!(p.disjunction());
-                    let follows = p.look(|p| {
-                        p.group(|p| {
-                            alt!(p, p.tok("else"));
-                            p.tok(":")
-                        })
-                    })?;
-                    if follows {
-                        return Ok(None);
-                    }
-                    Err(p.raise_at("SyntaxError", "expected 'else' after 'if' expression", a.lineno))
-                })()
-            });
-            inv!(p, {
-                (|| {
-                    let a = m!(p.tok("lambda"));
-                    p.lambda_params()?;
-                    m!(p.tok(":"));
-                    if !p.look(|p| p.kind(TokenKind::FStringMiddle))? {
-                        return Ok(None);
-                    }
-                    let lineno = p.line(a);
-                    Err(p.raise_at(
-                        "SyntaxError",
-                        "f-string: lambda expressions are not allowed without parentheses",
-                        lineno,
-                    ))
-                })()
-            });
-            Ok(None)
-        })
-    }
-
-    fn invalid_named_expression(&mut self) -> PResult<ExprRef> {
-        self.rule(|p| {
-            p.ensure()?;
-            if let Some((_, end)) = p.memo.get(&(p.mark, Rule::InvalidNamedExpression)) {
-                p.mark = *end;
-                return Ok(None);
-            }
-            let start = p.mark;
-            let result = p.invalid_named_expression_body()?;
-            p.mark = start;
-            p.memo
-                .insert((start, Rule::InvalidNamedExpression), (Memo::Expr(None), p.mark));
-            Ok(result)
-        })
-    }
-
-    fn invalid_named_expression_body(&mut self) -> PResult<ExprRef> {
-        let p = self;
-        inv!(p, {
-            (|| {
-                let a = m!(p.expression());
-                m!(p.tok(":="));
-                m!(p.expression());
-                Err(p.raise_at(
-                    "SyntaxError",
-                    format!("cannot use assignment expressions with {}", a.kind.target_name()),
-                    a.lineno,
-                ))
-            })()
-        });
-        inv!(p, {
-            (|| {
-                let a = m!(p.name_token());
-                m!(p.tok("="));
-                m!(p.bitwise_or());
-                let follows = p.look(|p| {
-                    p.group(|p| {
-                        alt!(p, p.tok("="));
-                        p.tok(":=")
-                    })
-                })?;
-                if follows {
-                    return Ok(None);
+    /// The arguments of a call and its closing parenthesis; *depth* is that of the primary.
+    ///
+    /// Python reads the first argument four rules below the primary, where it tries a generator expression,
+    /// and the other positional ones eight rules below it. The value of a keyword argument is read seven
+    /// rules below, one more after positional arguments and one more after another keyword argument.
+    fn call(&mut self, func: Expr, depth: u32) -> PyResult<Expr> {
+        let mut args = Vec::new();
+        let mut keywords: Vec<Keyword> = Vec::new();
+        loop {
+            if self.at(")") {
+                if keywords.is_empty() {
+                    // Before the parenthesis Python looks for one more positional argument.
+                    self.reach(depth + if args.is_empty() { 4 } else { 8 } + MISSING)?;
                 }
-                Err(p.raise_at(
-                    "SyntaxError",
-                    "invalid syntax. Maybe you meant '==' or ':=' instead of '='?",
-                    a.lineno,
-                ))
-            })()
-        });
-        inv!(p, {
-            (|| {
-                let excluded = p.look(|p| {
-                    p.group(|p| {
-                        alt!(p, {
-                            (|| {
-                                m!(p.list());
-                                Ok(Some(()))
-                            })()
-                        });
-                        alt!(p, {
-                            (|| {
-                                m!(p.tuple());
-                                Ok(Some(()))
-                            })()
-                        });
-                        alt!(p, {
-                            (|| {
-                                m!(p.genexp());
-                                Ok(Some(()))
-                            })()
-                        });
-                        for text in ["True", "None", "False"] {
-                            alt!(p, {
-                                (|| {
-                                    m!(p.tok(text));
-                                    Ok(Some(()))
-                                })()
-                            });
-                        }
-                        Ok(None)
-                    })
-                })?;
-                if excluded {
-                    return Ok(None);
+                break;
+            }
+            if self.at("**") {
+                return Err(PyException::value_error("keyword unpacking is not supported"));
+            }
+            let named = matches!(self.token, Token::Name(_)) && self.followed_by("=")?;
+            match std::mem::replace(&mut self.token, Token::End) {
+                Token::Name(arg) if named => {
+                    self.advance()?;
+                    self.advance()?;
+                    let value = depth + 7 + u32::from(!args.is_empty()) + u32::from(!keywords.is_empty());
+                    keywords.push(Keyword {
+                        arg,
+                        value: self.expression(value)?,
+                    });
                 }
-                let a = m!(p.bitwise_or());
-                m!(p.tok("="));
-                m!(p.bitwise_or());
-                let follows = p.look(|p| {
-                    p.group(|p| {
-                        alt!(p, p.tok("="));
-                        p.tok(":=")
-                    })
-                })?;
-                if follows {
-                    return Ok(None);
+                other => {
+                    self.token = other;
+                    if !keywords.is_empty() {
+                        // A positional argument after a keyword argument.
+                        return Err(self.unexpected());
+                    }
+                    args.push(self.expression(depth + if args.is_empty() { 4 } else { 8 })?);
                 }
-                Err(p.raise_at(
-                    "SyntaxError",
-                    format!(
-                        "cannot assign to {} here. Maybe you meant '==' instead of '='?",
-                        a.kind.target_name()
-                    ),
-                    a.lineno,
-                ))
-            })()
-        });
-        Ok(None)
-    }
-
-    fn invalid_comprehension(&mut self) -> PResult<ExprRef> {
-        self.rule(|p| {
-            inv!(p, {
-                (|| {
-                    m!(p.group(|p| {
-                        alt!(p, p.tok("["));
-                        alt!(p, p.tok("("));
-                        p.tok("{")
-                    }));
-                    let a = m!(p.starred_expression());
-                    m!(p.for_if_clauses());
-                    Err(p.raise_at(
-                        "SyntaxError",
-                        "iterable unpacking cannot be used in comprehension",
-                        a.lineno,
-                    ))
-                })()
-            });
-            inv!(p, {
-                (|| {
-                    m!(p.group(|p| {
-                        alt!(p, p.tok("["));
-                        p.tok("{")
-                    }));
-                    let a = m!(p.star_named_expression());
-                    m!(p.tok(","));
-                    m!(p.star_named_expressions());
-                    m!(p.for_if_clauses());
-                    Err(p.raise_at(
-                        "SyntaxError",
-                        "did you forget parentheses around the comprehension target?",
-                        a.lineno,
-                    ))
-                })()
-            });
-            inv!(p, {
-                (|| {
-                    m!(p.group(|p| {
-                        alt!(p, p.tok("["));
-                        p.tok("{")
-                    }));
-                    let a = m!(p.star_named_expression());
-                    m!(p.tok(","));
-                    m!(p.for_if_clauses());
-                    Err(p.raise_at(
-                        "SyntaxError",
-                        "did you forget parentheses around the comprehension target?",
-                        a.lineno,
-                    ))
-                })()
-            });
-            Ok(None)
-        })
-    }
-
-    fn invalid_dict_comprehension(&mut self) -> PResult<ExprRef> {
-        self.rule(|p| {
-            inv!(p, {
-                (|| {
-                    m!(p.tok("{"));
-                    let a = m!(p.tok("**"));
-                    m!(p.bitwise_or());
-                    m!(p.for_if_clauses());
-                    m!(p.tok("}"));
-                    let lineno = p.line(a);
-                    Err(p.raise_at(
-                        "SyntaxError",
-                        "dict unpacking cannot be used in dict comprehension",
-                        lineno,
-                    ))
-                })()
-            });
-            Ok(None)
-        })
-    }
-
-    fn invalid_default(&mut self) -> PResult<()> {
-        self.rule(|p| {
-            inv!(p, {
-                (|| {
-                    let a = m!(p.tok("="));
-                    let follows = p.look(|p| {
-                        p.group(|p| {
-                            alt!(p, p.tok(")"));
-                            p.tok(",")
-                        })
-                    })?;
-                    if !follows {
-                        return Ok(None);
-                    }
-                    let lineno = p.line(a);
-                    Err(p.raise_at("SyntaxError", "expected default value expression", lineno))
-                })()
-            });
-            Ok(None)
-        })
-    }
-
-    /// lambda_slash_no_default | lambda_slash_with_default
-    fn lambda_slash(&mut self) -> PResult<()> {
-        self.group(|p| {
-            alt!(p, p.lambda_slash_no_default());
-            p.lambda_slash_with_default()
-        })
-    }
-
-    fn invalid_lambda_parameters(&mut self) -> PResult<()> {
-        self.rule(|p| {
-            inv!(p, {
-                (|| {
-                    let a = m!(p.tok("/"));
-                    m!(p.tok(","));
-                    let lineno = p.line(a);
-                    Err(p.raise_at("SyntaxError", "at least one argument must precede /", lineno))
-                })()
-            });
-            inv!(p, {
-                (|| {
-                    m!(p.lambda_slash());
-                    p.loop0(|p| p.lambda_param_maybe_default())?;
-                    let a = m!(p.tok("/"));
-                    let lineno = p.line(a);
-                    Err(p.raise_at("SyntaxError", "/ may appear only once", lineno))
-                })()
-            });
-            inv!(p, {
-                (|| {
-                    p.lambda_slash_no_default()?;
-                    p.loop0(|p| p.lambda_param_no_default())?;
-                    m!(p.invalid_lambda_parameters_helper());
-                    let a = m!(p.lambda_param_no_default());
-                    Err(p.raise_at(
-                        "SyntaxError",
-                        "parameter without a default follows parameter with a default",
-                        a.lineno,
-                    ))
-                })()
-            });
-            inv!(p, {
-                (|| {
-                    p.loop0(|p| p.lambda_param_no_default())?;
-                    let a = m!(p.tok("("));
-                    m!(p.gather(",", |p| p.lambda_param()));
-                    p.tok(",")?;
-                    m!(p.tok(")"));
-                    let lineno = p.line(a);
-                    Err(p.raise_at(
-                        "SyntaxError",
-                        "Lambda expression parameters cannot be parenthesized",
-                        lineno,
-                    ))
-                })()
-            });
-            inv!(p, {
-                (|| {
-                    p.lambda_slash()?;
-                    p.loop0(|p| p.lambda_param_maybe_default())?;
-                    m!(p.tok("*"));
-                    m!(p.group(|p| {
-                        alt!(p, {
-                            (|| {
-                                m!(p.tok(","));
-                                Ok(Some(()))
-                            })()
-                        });
-                        m!(p.lambda_param_no_default());
-                        Ok(Some(()))
-                    }));
-                    p.loop0(|p| p.lambda_param_maybe_default())?;
-                    let a = m!(p.tok("/"));
-                    let lineno = p.line(a);
-                    Err(p.raise_at("SyntaxError", "/ must be ahead of *", lineno))
-                })()
-            });
-            inv!(p, {
-                (|| {
-                    m!(p.loop1(|p| p.lambda_param_maybe_default()));
-                    m!(p.tok("/"));
-                    let a = m!(p.tok("*"));
-                    let lineno = p.line(a);
-                    Err(p.raise_at("SyntaxError", "expected comma between / and *", lineno))
-                })()
-            });
-            Ok(None)
-        })
-    }
-
-    fn invalid_lambda_parameters_helper(&mut self) -> PResult<()> {
-        self.rule(|p| {
-            alt!(p, p.lambda_slash_with_default());
-            m!(p.loop1(|p| p.lambda_param_with_default()));
-            Ok(Some(()))
-        })
-    }
-
-    fn invalid_lambda_star_etc(&mut self) -> PResult<()> {
-        self.rule(|p| {
-            inv!(p, {
-                (|| {
-                    m!(p.tok("*"));
-                    m!(p.group(|p| {
-                        alt!(p, p.tok(":"));
-                        m!(p.tok(","));
-                        p.group(|p| {
-                            alt!(p, p.tok(":"));
-                            p.tok("**")
-                        })
-                    }));
-                    Err(p.raise_syntax("named arguments must follow bare *"))
-                })()
-            });
-            inv!(p, {
-                (|| {
-                    m!(p.tok("*"));
-                    m!(p.lambda_param());
-                    let a = m!(p.tok("="));
-                    let lineno = p.line(a);
-                    Err(p.raise_at(
-                        "SyntaxError",
-                        "var-positional argument cannot have default value",
-                        lineno,
-                    ))
-                })()
-            });
-            inv!(p, {
-                (|| {
-                    m!(p.tok("*"));
-                    m!(p.group(|p| {
-                        alt!(p, {
-                            (|| {
-                                m!(p.lambda_param_no_default());
-                                Ok(Some(()))
-                            })()
-                        });
-                        m!(p.tok(","));
-                        Ok(Some(()))
-                    }));
-                    p.loop0(|p| p.lambda_param_maybe_default())?;
-                    let a = m!(p.tok("*"));
-                    m!(p.group(|p| {
-                        alt!(p, {
-                            (|| {
-                                m!(p.lambda_param_no_default());
-                                Ok(Some(()))
-                            })()
-                        });
-                        m!(p.tok(","));
-                        Ok(Some(()))
-                    }));
-                    let lineno = p.line(a);
-                    Err(p.raise_at("SyntaxError", "* argument may appear only once", lineno))
-                })()
-            });
-            Ok(None)
-        })
-    }
-
-    fn invalid_lambda_kwds(&mut self) -> PResult<()> {
-        self.rule(|p| {
-            inv!(p, {
-                (|| {
-                    m!(p.tok("**"));
-                    m!(p.lambda_param());
-                    let a = m!(p.tok("="));
-                    let lineno = p.line(a);
-                    Err(p.raise_at("SyntaxError", "var-keyword argument cannot have default value", lineno))
-                })()
-            });
-            inv!(p, {
-                (|| {
-                    m!(p.tok("**"));
-                    m!(p.lambda_param());
-                    m!(p.tok(","));
-                    let a = m!(p.lambda_param());
-                    Err(p.raise_at("SyntaxError", "arguments cannot follow var-keyword argument", a.lineno))
-                })()
-            });
-            inv!(p, {
-                (|| {
-                    m!(p.tok("**"));
-                    m!(p.lambda_param());
-                    m!(p.tok(","));
-                    let a = m!(p.group(|p| {
-                        alt!(p, p.tok("*"));
-                        alt!(p, p.tok("**"));
-                        p.tok("/")
-                    }));
-                    let lineno = p.line(a);
-                    Err(p.raise_at("SyntaxError", "arguments cannot follow var-keyword argument", lineno))
-                })()
-            });
-            Ok(None)
-        })
-    }
-
-    fn invalid_for_target(&mut self) -> PResult<Comprehension> {
-        self.rule(|p| {
-            inv!(p, {
-                (|| {
-                    p.kind(TokenKind::Async)?;
-                    m!(p.tok("for"));
-                    let a = m!(p.star_expressions());
-                    match invalid_target(&a) {
-                        Some(target) => Err(p.raise_at(
-                            "SyntaxError",
-                            format!("cannot assign to {}", target.kind.target_name()),
-                            target.lineno,
-                        )),
-                        None => Ok(Some(())),
-                    }
-                })()
-            });
-            Ok(None)
-        })
-    }
-
-    fn invalid_group(&mut self) -> PResult<ExprRef> {
-        self.rule(|p| {
-            inv!(p, {
-                (|| {
-                    m!(p.tok("("));
-                    let a = m!(p.starred_expression());
-                    m!(p.tok(")"));
-                    Err(p.raise_at("SyntaxError", "cannot use starred expression here", a.lineno))
-                })()
-            });
-            inv!(p, {
-                (|| {
-                    m!(p.tok("("));
-                    let a = m!(p.tok("**"));
-                    m!(p.expression());
-                    m!(p.tok(")"));
-                    let lineno = p.line(a);
-                    Err(p.raise_at("SyntaxError", "cannot use double starred expression here", lineno))
-                })()
-            });
-            Ok(None)
-        })
-    }
-
-    fn invalid_double_starred_kvpairs(&mut self) -> PResult<()> {
-        self.rule(|p| {
-            alt!(p, {
-                (|| {
-                    m!(p.gather(",", |p| p.double_starred_kvpair()));
-                    m!(p.tok(","));
-                    m!(p.invalid_kvpair());
-                    Ok(Some(()))
-                })()
-            });
-            inv!(p, {
-                (|| {
-                    m!(p.expression());
-                    m!(p.tok(":"));
-                    let a = m!(p.tok("*"));
-                    m!(p.bitwise_or());
-                    let lineno = p.line(a);
-                    Err(p.raise_at(
-                        "SyntaxError",
-                        "cannot use a starred expression in a dictionary value",
-                        lineno,
-                    ))
-                })()
-            });
-            inv!(p, {
-                (|| {
-                    m!(p.expression());
-                    let a = m!(p.tok(":"));
-                    let follows = p.look(|p| {
-                        p.group(|p| {
-                            alt!(p, p.tok("}"));
-                            p.tok(",")
-                        })
-                    })?;
-                    if !follows {
-                        return Ok(None);
-                    }
-                    let lineno = p.line(a);
-                    Err(p.raise_at(
-                        "SyntaxError",
-                        "expression expected after dictionary key and ':'",
-                        lineno,
-                    ))
-                })()
-            });
-            Ok(None)
-        })
-    }
-
-    fn invalid_kvpair(&mut self) -> PResult<()> {
-        self.rule(|p| {
-            inv!(p, {
-                (|| {
-                    let a = m!(p.expression());
-                    if p.look_tok(":")? {
-                        return Ok(None);
-                    }
-                    Err(p.raise_at("SyntaxError", "':' expected after dictionary key", a.lineno))
-                })()
-            });
-            inv!(p, {
-                (|| {
-                    m!(p.expression());
-                    m!(p.tok(":"));
-                    let a = m!(p.tok("*"));
-                    m!(p.bitwise_or());
-                    let lineno = p.line(a);
-                    Err(p.raise_at(
-                        "SyntaxError",
-                        "cannot use a starred expression in a dictionary value",
-                        lineno,
-                    ))
-                })()
-            });
-            inv!(p, {
-                (|| {
-                    m!(p.expression());
-                    let a = m!(p.tok(":"));
-                    let follows = p.look(|p| {
-                        p.group(|p| {
-                            alt!(p, p.tok("}"));
-                            p.tok(",")
-                        })
-                    })?;
-                    if !follows {
-                        return Ok(None);
-                    }
-                    let lineno = p.line(a);
-                    Err(p.raise_at(
-                        "SyntaxError",
-                        "expression expected after dictionary key and ':'",
-                        lineno,
-                    ))
-                })()
-            });
-            Ok(None)
-        })
-    }
-
-    fn invalid_starred_expression(&mut self) -> PResult<ExprRef> {
-        self.rule(|p| {
-            inv!(p, {
-                (|| {
-                    let a = m!(p.tok("*"));
-                    m!(p.expression());
-                    m!(p.tok("="));
-                    m!(p.expression());
-                    let lineno = p.line(a);
-                    Err(p.raise_at("SyntaxError", "cannot assign to iterable argument unpacking", lineno))
-                })()
-            });
-            Ok(None)
-        })
-    }
-
-    /// yield_expr | star_expressions
-    fn field_expression(&mut self) -> PResult<ExprRef> {
-        self.group(|p| {
-            alt!(p, p.yield_expr());
-            p.star_expressions()
-        })
-    }
-
-    /// The start of a replacement field up to its conversion: '{' expression '='? ['!' NAME]
-    fn field_head(&mut self, with_conversion: bool) -> PResult<()> {
-        m!(self.tok("{"));
-        m!(self.field_expression());
-        self.tok("=")?;
-        if with_conversion {
-            self.group(|p| {
-                m!(p.tok("!"));
-                p.name_token()
-            })?;
+            }
+            if !self.take(",")? {
+                break;
+            }
         }
-        Ok(Some(()))
-    }
-
-    fn invalid_replacement_field(&mut self) -> PResult<()> {
-        self.rule(|p| {
-            let before: [(&str, &str); 4] = [
-                ("=", "f-string: valid expression required before '='"),
-                ("!", "f-string: valid expression required before '!'"),
-                (":", "f-string: valid expression required before ':'"),
-                ("}", "f-string: valid expression required before '}'"),
-            ];
-            for (text, message) in before {
-                inv!(p, {
-                    (|| {
-                        m!(p.tok("{"));
-                        let a = m!(p.tok(text));
-                        let lineno = p.line(a);
-                        Err(p.raise_at("SyntaxError", message, lineno))
-                    })()
-                });
-            }
-            inv!(p, {
-                (|| {
-                    m!(p.tok("{"));
-                    if p.look(|p| p.field_expression())? {
-                        return Ok(None);
-                    }
-                    Err(p.raise_on_next_token("f-string: expecting a valid expression after '{'"))
-                })()
-            });
-            inv!(p, {
-                (|| {
-                    m!(p.tok("{"));
-                    m!(p.field_expression());
-                    let follows = p.look(|p| {
-                        p.group(|p| {
-                            alt!(p, p.tok("="));
-                            alt!(p, p.tok("!"));
-                            alt!(p, p.tok(":"));
-                            p.tok("}")
-                        })
-                    })?;
-                    if follows {
-                        return Ok(None);
-                    }
-                    Err(p.raise_on_next_token("f-string: expecting '=', or '!', or ':', or '}'"))
-                })()
-            });
-            inv!(p, {
-                (|| {
-                    m!(p.tok("{"));
-                    m!(p.field_expression());
-                    m!(p.tok("="));
-                    let follows = p.look(|p| {
-                        p.group(|p| {
-                            alt!(p, p.tok("!"));
-                            alt!(p, p.tok(":"));
-                            p.tok("}")
-                        })
-                    })?;
-                    if follows {
-                        return Ok(None);
-                    }
-                    Err(p.raise_on_next_token("f-string: expecting '!', or ':', or '}'"))
-                })()
-            });
-            alt!(p, {
-                (|| {
-                    m!(p.field_head(false));
-                    m!(p.invalid_conversion_character());
-                    Ok(None::<()>)
-                })()
-            });
-            inv!(p, {
-                (|| {
-                    m!(p.field_head(true));
-                    let follows = p.look(|p| {
-                        p.group(|p| {
-                            alt!(p, p.tok(":"));
-                            p.tok("}")
-                        })
-                    })?;
-                    if follows {
-                        return Ok(None);
-                    }
-                    Err(p.raise_on_next_token("f-string: expecting ':' or '}'"))
-                })()
-            });
-            inv!(p, {
-                (|| {
-                    m!(p.field_head(true));
-                    m!(p.tok(":"));
-                    p.loop0(|p| p.fstring_format_spec())?;
-                    if p.look_tok("}")? {
-                        return Ok(None);
-                    }
-                    Err(p.raise_on_next_token("f-string: expecting '}', or format specs"))
-                })()
-            });
-            inv!(p, {
-                (|| {
-                    m!(p.field_head(true));
-                    if p.look_tok("}")? {
-                        return Ok(None);
-                    }
-                    Err(p.raise_on_next_token("f-string: expecting '}'"))
-                })()
-            });
-            Ok(None)
-        })
-    }
-
-    fn invalid_conversion_character(&mut self) -> PResult<()> {
-        self.rule(|p| {
-            inv!(p, {
-                (|| {
-                    m!(p.tok("!"));
-                    let follows = p.look(|p| {
-                        p.group(|p| {
-                            alt!(p, p.tok(":"));
-                            p.tok("}")
-                        })
-                    })?;
-                    if !follows {
-                        return Ok(None);
-                    }
-                    Err(p.raise_on_next_token("f-string: missing conversion character"))
-                })()
-            });
-            inv!(p, {
-                (|| {
-                    m!(p.tok("!"));
-                    if p.look(|p| p.name_token())? {
-                        return Ok(None);
-                    }
-                    Err(p.raise_on_next_token("f-string: invalid conversion character"))
-                })()
-            });
-            Ok(None)
-        })
-    }
-}
-
-enum FStringPart {
-    Field,
-    Text(String),
-}
-
-fn call_node(func: &ExprRef, arguments: Option<CallArgs>) -> ExprRef {
-    let (args, keywords) = match arguments {
-        Some(call) => {
-            let keywords = call
-                .keywords
-                .iter()
-                .map(|keyword| Keyword {
-                    arg: keyword.arg.clone(),
-                    value: keyword.value.clone(),
-                })
-                .collect();
-            (call.args, keywords)
-        }
-        None => (Vec::new(), Vec::new()),
-    };
-    like(
-        ExprKind::Call {
-            func: func.clone(),
+        self.expect(")")?;
+        Ok(node(ExprKind::Call {
+            func: Box::new(func),
             args,
             keywords,
-        },
-        func,
-    )
-}
+        }))
+    }
 
-/// Positional arguments followed by the starred ones among the keywords, and the keywords.
-fn collect_call_seqs(mut args: Vec<ExprRef>, rest: Vec<KeywordOrStarred>) -> CallArgs {
-    let mut keywords = Vec::new();
-    for item in rest {
-        match item {
-            KeywordOrStarred::Keyword(keyword) => keywords.push(keyword),
-            KeywordOrStarred::Starred(expr) => args.push(expr),
+    fn atom(&mut self, depth: u32) -> PyResult<Expr> {
+        // Python tries a name and the three constant words first, then a string, which takes it one rule
+        // deeper, or four when it is one, then a number.
+        let (constant, depth) = match std::mem::replace(&mut self.token, Token::End) {
+            Token::Name(name) => {
+                self.reach(depth)?;
+                self.advance()?;
+                return Ok(node(ExprKind::Name(name)));
+            }
+            Token::Op("None") => (Constant::None, depth),
+            Token::Op("True") => (Constant::Bool(true), depth),
+            Token::Op("False") => (Constant::Bool(false), depth),
+            Token::Int(value) => (Constant::Int(value), depth + 1),
+            Token::Float(value) => (Constant::Float(value), depth + 1),
+            Token::Str(mut text) => {
+                self.advance()?;
+                while let Token::Str(more) = &self.token {
+                    text.push_str(more);
+                    self.advance()?;
+                }
+                self.reach(depth + 4)?;
+                return Ok(node(ExprKind::Constant(Constant::Str(text))));
+            }
+            Token::Op("(") => {
+                self.advance()?;
+                return self.parenthesized(depth);
+            }
+            Token::Op("[") => {
+                self.advance()?;
+                return self.list(depth);
+            }
+            other => {
+                self.token = other;
+                return Err(self.unexpected());
+            }
+        };
+        self.reach(depth)?;
+        self.advance()?;
+        Ok(node(ExprKind::Constant(constant)))
+    }
+
+    /// A parenthesized expression or a tuple, after the opening parenthesis; *depth* is that of the atom.
+    /// Python reads the first expression six rules below it, the second eight and the others nine.
+    fn parenthesized(&mut self, depth: u32) -> PyResult<Expr> {
+        if self.take(")")? {
+            self.reach(depth + 6 + MISSING)?;
+            return Ok(node(ExprKind::Tuple(Vec::new())));
         }
+        let first = self.expression(depth + 6)?;
+        if !self.at(",") {
+            self.expect(")")?;
+            return Ok(first);
+        }
+        let mut elts = vec![first];
+        while self.take(",")? {
+            let element = depth + if elts.len() == 1 { 8 } else { 9 };
+            if self.at(")") {
+                self.reach(element + MISSING)?;
+                break;
+            }
+            elts.push(self.expression(element)?);
+        }
+        self.expect(")")?;
+        Ok(node(ExprKind::Tuple(elts)))
     }
-    CallArgs {
-        args,
-        keywords: Rc::new(keywords),
-    }
-}
 
-/// The first part of a `for` target that cannot be assigned to.
-fn invalid_target(e: &ExprRef) -> Option<ExprRef> {
-    match &e.kind {
-        ExprKind::List(elts) | ExprKind::Tuple(elts) => elts.iter().find_map(invalid_target),
-        ExprKind::Starred(value) => invalid_target(value),
-        ExprKind::Compare { left, ops, .. } => {
-            if ops.first() == Some(&CmpOperator::In) {
-                invalid_target(left)
-            } else {
-                None
+    /// A list, after the opening bracket; *depth* is that of the atom. Python reads the first element seven
+    /// rules below it and the others eight.
+    fn list(&mut self, depth: u32) -> PyResult<Expr> {
+        let mut elts = Vec::new();
+        loop {
+            let element = depth + if elts.is_empty() { 7 } else { 8 };
+            if self.at("]") {
+                self.reach(element + MISSING)?;
+                break;
+            }
+            elts.push(self.expression(element)?);
+            if !self.take(",")? {
+                break;
             }
         }
-        ExprKind::Name(_) | ExprKind::Subscript | ExprKind::Attribute { .. } => None,
-        _ => Some(e.clone()),
+        self.expect("]")?;
+        Ok(node(ExprKind::List(elts)))
     }
 }
 
-/// Value of a NUMBER token without its underscores; the error is the text of the `ValueError` of `int`.
-fn parse_number(text: &str) -> Result<Constant, String> {
-    let bytes = text.as_bytes();
-    let last = bytes.last().copied().unwrap_or(b'0');
-    let imaginary = last == b'j' || last == b'J';
-    let lower = text.to_ascii_lowercase();
-    let radix = if lower.starts_with("0x") {
-        Some(16)
-    } else if lower.starts_with("0o") {
-        Some(8)
-    } else if lower.starts_with("0b") {
-        Some(2)
-    } else {
-        None
-    };
-    if let Some(radix) = radix {
-        return BigInt::parse_radix(&bytes[2..], radix)
-            .map(Constant::Int)
-            .ok_or_else(|| "invalid literal".to_string());
-    }
-    if bytes.iter().all(|byte| *byte == b'0') {
-        // Zeros alone are read as a machine integer, whatever their number.
-        return Ok(Constant::Int(BigInt::zero()));
-    }
-    if bytes.iter().all(u8::is_ascii_digit) {
-        let digits = bytes.len();
-        if digits > MAX_STR_DIGITS {
-            return Err(format!(
-                "Exceeds the limit ({MAX_STR_DIGITS} digits) for integer string conversion: value has {digits} \
-                 digits; use sys.set_int_max_str_digits() to increase the limit"
-            ));
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A tree in prefix form.
+    fn show(expr: &Expr) -> String {
+        let list = |head: &str, items: &[Expr]| {
+            let mut out = format!("({head}");
+            for item in items {
+                out.push(' ');
+                out.push_str(&show(item));
+            }
+            out + ")"
+        };
+        match &expr.kind {
+            ExprKind::Constant(Constant::Int(value)) => value.to_decimal_string(),
+            ExprKind::Constant(Constant::Str(value)) => format!("{value:?}"),
+            ExprKind::Constant(constant) => format!("{constant:?}"),
+            ExprKind::Name(name) => name.clone(),
+            ExprKind::Attribute { value, attr } => format!("(. {} {attr})", show(value)),
+            ExprKind::BinOp { left, op, right } => format!("({op:?} {} {})", show(left), show(right)),
+            ExprKind::UnaryOp { op, operand } => format!("({op:?} {})", show(operand)),
+            ExprKind::BoolOp { op, values } => list(&format!("{op:?}"), values),
+            ExprKind::Compare { left, ops, comparators } => {
+                let mut out = format!("(Compare {}", show(left));
+                for (op, comparator) in ops.iter().zip(comparators) {
+                    out.push_str(&format!(" {op:?} {}", show(comparator)));
+                }
+                out + ")"
+            }
+            ExprKind::IfExp { test, body, orelse } => format!("(If {} {} {})", show(test), show(body), show(orelse)),
+            ExprKind::List(elts) => list("List", elts),
+            ExprKind::Tuple(elts) => list("Tuple", elts),
+            ExprKind::Call { func, args, keywords } => {
+                let mut out = list(&format!("Call {}", show(func)), args);
+                out.pop();
+                for keyword in keywords {
+                    out.push_str(&format!(" {}={}", keyword.arg, show(&keyword.value)));
+                }
+                out + ")"
+            }
         }
-        return BigInt::parse_radix(bytes, 10)
-            .map(Constant::Int)
-            .ok_or_else(|| "invalid literal".to_string());
     }
-    let body = if imaginary { &text[..text.len() - 1] } else { text };
-    let value: f64 = body.parse().map_err(|_| "invalid literal".to_string())?;
-    Ok(if imaginary {
-        Constant::Complex(value)
-    } else {
-        Constant::Float(value)
-    })
+
+    fn parsed(source: &str) -> String {
+        match parse_expression(source) {
+            Ok(tree) => show(&tree),
+            Err(error) => format!("{}: {}", error.class, error.message),
+        }
+    }
+
+    const SYNTAX_ERROR: &str = "SyntaxError: invalid syntax (<unknown>, line 1)";
+
+    #[test]
+    fn operators_bind_as_in_python() {
+        for (source, tree) in [
+            ("-2 ** 2", "(USub (Pow 2 2))"),
+            ("2 ** -1", "(Pow 2 (USub 1))"),
+            ("2 ** 3 ** 2", "(Pow 2 (Pow 3 2))"),
+            ("-a ** -b ** +c", "(USub (Pow a (USub (Pow b (UAdd c)))))"),
+            ("1 - 2 - 3", "(Sub (Sub 1 2) 3)"),
+            (
+                "1 + 2 * 3 // 4 % 5 / 6",
+                "(Add 1 (Div (Mod (FloorDiv (Mult 2 3) 4) 5) 6))",
+            ),
+            ("not a == b", "(Not (Compare a Eq b))"),
+            ("not not a", "(Not (Not a))"),
+            ("a < b <= c != d > e >= f", "(Compare a Lt b LtE c NotEq d Gt e GtE f)"),
+            ("a or b and not c or d", "(Or a (And b (Not c)) d)"),
+            ("a if b else c if d else e", "(If b a (If d c e))"),
+            (
+                "a or b if c < d else e, f",
+                "(Tuple (If (Compare c Lt d) (Or a b) e) f)",
+            ),
+            ("1,", "(Tuple 1)"),
+            ("()", "(Tuple)"),
+            ("(1)", "1"),
+            ("(1,)", "(Tuple 1)"),
+            ("(1, 2,)", "(Tuple 1 2)"),
+            ("[]", "(List)"),
+            ("[1, [2,],]", "(List 1 (List 2))"),
+            ("f()", "(Call f)"),
+            ("math.pi", "(. math pi)"),
+            (
+                "f(1, 2,).x(a=3, b=4,)(5, c=6)",
+                "(Call (Call (. (Call f 1 2) x) a=3 b=4) 5 c=6)",
+            ),
+            ("None is_ True", SYNTAX_ERROR),
+            ("True if False else None", "(If Bool(false) Bool(true) None)"),
+        ] {
+            assert_eq!(parsed(source), tree, "{source}");
+        }
+    }
+
+    #[test]
+    fn literals_have_the_value_python_reads() {
+        for (source, tree) in [
+            ("1_000", "1000"),
+            ("0x_fF", "255"),
+            ("0o17", "15"),
+            ("0B1_0", "2"),
+            ("00_0", "0"),
+            ("1.", "Float(1.0)"),
+            (".5e1", "Float(5.0)"),
+            ("1_0.2_5E-1_0", "Float(1.025e-9)"),
+            ("09.5", "Float(9.5)"),
+            ("1e400", "Float(inf)"),
+            ("1if 2else 3", "(If 2 1 3)"),
+            ("0x1for 2", "(Or 31 2)"),
+            ("1 if 09else 2", "(If Float(9.0) 1 2)"),
+            ("'a' \"b\" '''c\nd''' r'\\n' U'\\n'", "\"abc\\nd\\\\n\\n\""),
+            ("'\\x41\\u00e9\\U0001F600\\101\\7\\q\\\n'", "\"Aé😀A\\u{7}\\\\q\""),
+            ("'\\''", "\"'\""),
+            ("''", "\"\""),
+        ] {
+            assert_eq!(parsed(source), tree, "{source}");
+        }
+        for source in [
+            "09",
+            "1__0",
+            "1_",
+            "0x",
+            "0b2",
+            "0o8",
+            "1e",
+            "1e+",
+            "1._5",
+            "1a",
+            "1.real",
+            "0_x1",
+            "'a",
+            "'a\nb'",
+            "'\\x4'",
+            "'\\U00110000'",
+            "'\\N{}'",
+            "'''a''",
+            "ur'a'",
+            "'a' 1",
+        ] {
+            assert_eq!(parsed(source), SYNTAX_ERROR, "{source}");
+        }
+        assert_eq!(parsed(&"9".repeat(MAX_STR_DIGITS)).len(), MAX_STR_DIGITS);
+        assert_eq!(parsed(&"9".repeat(MAX_STR_DIGITS + 1)), SYNTAX_ERROR);
+        assert_eq!(parsed(&"0".repeat(MAX_STR_DIGITS + 1)), "0");
+    }
+
+    #[test]
+    fn white_space_comments_and_joined_lines_are_those_of_python() {
+        for (source, tree) in [
+            ("1 +\t2\x0c# a comment", "(Add 1 2)"),
+            ("1 + \\\n 2", "(Add 1 2)"),
+            ("(1,\n\n  # between the lines\n 2)", "(Tuple 1 2)"),
+            ("f(\r\n1\r)", "(Call f 1)"),
+            ("# before\n\n1\n\n  # after", "1"),
+            ("\\\n1", "1"),
+            ("1 \\", SYNTAX_ERROR),
+            ("1 + \\ \n 2", SYNTAX_ERROR),
+            ("1 +\n2", "SyntaxError: invalid syntax (<unknown>, line 1)"),
+            ("1\n2", "SyntaxError: invalid syntax (<unknown>, line 2)"),
+            ("# before\n 1", "SyntaxError: invalid syntax (<unknown>, line 2)"),
+            ("\\\n 1", "SyntaxError: invalid syntax (<unknown>, line 2)"),
+            ("", SYNTAX_ERROR),
+            ("1\0", SYNTAX_ERROR),
+            ("é", SYNTAX_ERROR),
+            ("(1]", SYNTAX_ERROR),
+            ("f(a=1, 2)", SYNTAX_ERROR),
+            ("f((a)=1)", SYNTAX_ERROR),
+            ("a if b", SYNTAX_ERROR),
+            ("a.1", SYNTAX_ERROR),
+            ("1 <> 2", SYNTAX_ERROR),
+            ("class", SYNTAX_ERROR),
+        ] {
+            assert_eq!(parsed(source), tree, "{source}");
+        }
+    }
+
+    #[test]
+    fn a_construct_outside_the_subset_is_named() {
+        for (source, message) in [
+            ("~1", "unsupported expression element: UnaryOp"),
+            ("1 | 2", "unsupported expression element: BinOp"),
+            ("1 << 2", "unsupported expression element: BinOp"),
+            ("a @ b", "unsupported expression element: BinOp"),
+            ("a[0]", "unsupported expression element: Subscript"),
+            ("[*a]", "unsupported expression element: Starred"),
+            ("f(*a)", "unsupported expression element: Starred"),
+            ("f(**a)", "keyword unpacking is not supported"),
+            ("lambda: 1", "unsupported expression element: Lambda"),
+            ("{1: 2}", "unsupported expression element: Dict or Set"),
+            ("(a := 1)", "unsupported expression element: NamedExpr"),
+            ("[a for a in b]", "unsupported expression element: ListComp"),
+            ("f(a for a in b)", "unsupported expression element: GeneratorExp"),
+            ("await a", "unsupported expression element: Await"),
+            ("(yield)", "unsupported expression element: Yield"),
+            ("f'{a}'", "unsupported expression element: JoinedStr"),
+            ("'a' f'b'", "unsupported expression element: JoinedStr"),
+            ("a in b", "unsupported comparison: In"),
+            ("a not in b", "unsupported comparison: NotIn"),
+            ("a is b", "unsupported comparison: Is"),
+            ("a is not b", "unsupported comparison: IsNot"),
+            ("...", "unsupported constant: Ellipsis"),
+            ("1.5j", "unsupported constant: 1.5j"),
+            ("rb'a'", "unsupported constant: bytes literal"),
+            ("'\\N{BULLET}'", "a \\N{...} character name escape is not supported"),
+            ("'\\ud800'", "a string holding the surrogate U+D800 is not supported"),
+            // Also where Python would not evaluate it.
+            ("True or a[0]", "unsupported expression element: Subscript"),
+        ] {
+            assert_eq!(parsed(source), format!("ValueError: {message}"), "{source}");
+        }
+    }
+
+    #[test]
+    fn nesting_is_refused_where_python_refuses_it() {
+        // Two hundred open brackets take more stack than a test thread has in an unoptimized build.
+        let checks = || {
+            let overflow = Err("MemoryError: Parser stack overflowed - Python source too complex to parse".to_string());
+            let syntax_error = Err(SYNTAX_ERROR.to_string());
+            // The depth of the tree of a nested expression, or its error.
+            let nested = |open: &str, count: usize, leaf: &str, close: &str| {
+                parse_expression(&format!("{}{leaf}{}", open.repeat(count), close.repeat(count)))
+                    .map(|tree| tree.depth)
+                    .map_err(|error| format!("{}: {}", error.class, error.message))
+            };
+            // Python reaches rule 26 for a number and one rule more for each sign.
+            assert_eq!(nested("-", 5974, "1", ""), Ok(5975));
+            assert_eq!(nested("-", 5975, "1", ""), overflow);
+            assert_eq!(nested("not ", 5975, "x", ""), Ok(5976));
+            assert_eq!(nested("not ", 5976, "x", ""), overflow);
+            assert_eq!(nested("2 ** ", 2987, "1", ""), Ok(2988));
+            assert_eq!(nested("2 ** ", 2988, "1", ""), overflow);
+            assert_eq!(nested("1 if 1 else ", 5974, "1", ""), Ok(5975));
+            assert_eq!(nested("1 if 1 else ", 5975, "1", ""), overflow);
+            // An empty call reaches 25 rules more than its name.
+            assert_eq!(nested("-", 5950, "f()", ""), Ok(5952));
+            assert_eq!(nested("-", 5951, "f()", ""), overflow);
+            assert_eq!(nested("(", MAX_BRACKETS, "1", ")"), Ok(1));
+            assert_eq!(nested("(", MAX_BRACKETS + 1, "1", ")"), syntax_error);
+            assert_eq!(nested("[", MAX_BRACKETS, "", "]"), Ok(200));
+            assert_eq!(nested("[", MAX_BRACKETS + 1, "", "]"), syntax_error);
+            assert_eq!(nested("f(", MAX_BRACKETS, "1", ")"), Ok(201));
+            // A chain of operators nests no rules, only the tree.
+            assert_eq!(nested("", 0, &format!("1{}", " + 1".repeat(20000)), ""), Ok(20001));
+        };
+        let thread = std::thread::Builder::new().stack_size(1 << 24).spawn(checks);
+        thread.expect("thread").join().expect("checks");
+    }
 }

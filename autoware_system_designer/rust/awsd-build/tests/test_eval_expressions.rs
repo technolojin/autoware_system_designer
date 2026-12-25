@@ -120,7 +120,7 @@ fn a_failure_is_the_exception_of_the_interpreter() {
         format!("{}: {}", error.class, error.message)
     };
     assert_eq!(failure("1 +"), "SyntaxError: invalid syntax (<unknown>, line 1)");
-    assert_eq!(failure("(1"), "SyntaxError: '(' was never closed (<unknown>, line 1)");
+    assert_eq!(failure("(1"), "SyntaxError: invalid syntax (<unknown>, line 1)");
     assert_eq!(failure("1 / 0"), "ZeroDivisionError: division by zero");
     assert_eq!(failure("1.0 // 0"), "ZeroDivisionError: float floor division by zero");
     assert_eq!(
@@ -156,7 +156,7 @@ fn a_failure_is_the_exception_of_the_interpreter() {
     );
     assert_eq!(
         failure(&format!("{}1{}", "(".repeat(201), ")".repeat(201))),
-        "SyntaxError: too many nested parentheses (<unknown>, line 1)"
+        "SyntaxError: invalid syntax (<unknown>, line 1)"
     );
 }
 

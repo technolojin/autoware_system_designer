@@ -280,34 +280,6 @@ pub(crate) fn str_repr(text: &str) -> String {
     out
 }
 
-/// `repr(value)` of a bytes object.
-pub(crate) fn bytes_repr(bytes: &[u8]) -> String {
-    let quote = if bytes.contains(&b'\'') && !bytes.contains(&b'"') {
-        '"'
-    } else {
-        '\''
-    };
-    let mut out = String::with_capacity(bytes.len() + 3);
-    out.push('b');
-    out.push(quote);
-    for byte in bytes {
-        match *byte {
-            b'\\' => out.push_str("\\\\"),
-            b'\t' => out.push_str("\\t"),
-            b'\n' => out.push_str("\\n"),
-            b'\r' => out.push_str("\\r"),
-            byte if byte as char == quote => {
-                out.push('\\');
-                out.push(quote);
-            }
-            byte if !(b' '..0x7f).contains(&byte) => out.push_str(&format!("\\x{byte:02x}")),
-            byte => out.push(byte as char),
-        }
-    }
-    out.push(quote);
-    out
-}
-
 // -------------------------------------------------------------------------------------------------------------
 // Conversions between numbers
 
@@ -381,15 +353,9 @@ fn operator_symbol(op: BinOperator) -> &'static str {
         BinOperator::Add => "+",
         BinOperator::Sub => "-",
         BinOperator::Mult => "*",
-        BinOperator::MatMult => "@",
         BinOperator::Div => "/",
         BinOperator::Mod => "%",
         BinOperator::Pow => "** or pow()",
-        BinOperator::LShift => "<<",
-        BinOperator::RShift => ">>",
-        BinOperator::BitOr => "|",
-        BinOperator::BitXor => "^",
-        BinOperator::BitAnd => "&",
         BinOperator::FloorDiv => "//",
     }
 }
@@ -444,7 +410,6 @@ fn int_arithmetic(op: BinOperator, a: &BigInt, b: &BigInt) -> PyResult<PyValue> 
                 None => return Err(PyException::new("MemoryError", "")),
             }
         }
-        _ => return Err(PyException::type_error("unsupported operator")),
     })
 }
 
@@ -499,7 +464,6 @@ fn float_arithmetic(op: BinOperator, a: f64, b: f64) -> PyResult<PyValue> {
             modulo
         }
         BinOperator::Pow => return float_pow(a, b),
-        _ => return Err(PyException::type_error("unsupported operator")),
     }))
 }
 
@@ -879,10 +843,6 @@ fn compare_symbol(op: CmpOperator) -> &'static str {
         CmpOperator::GtE => ">=",
         CmpOperator::Eq => "==",
         CmpOperator::NotEq => "!=",
-        CmpOperator::Is => "is",
-        CmpOperator::IsNot => "is not",
-        CmpOperator::In => "in",
-        CmpOperator::NotIn => "not in",
     }
 }
 
