@@ -32,6 +32,8 @@
   // into the links between them; one below shows every event.
   const PROCESS_ABOVE = 80;
 
+  const count = (n, noun) => `${n} ${noun}${n === 1 ? "" : "s"}`;
+
   class ChainViewModule extends DiagramBase {
     constructor(container, options = {}) {
       super(container, options);
@@ -247,9 +249,11 @@
           text(
             "div",
             "chain-head-meta",
-            `${totals.chains + totals.trivial} chains · ` +
-              `${totals.fragments} unclocked fragments · ` +
-              `${totals.events} linked events`,
+            [
+              count(totals.chains + totals.trivial, "chain"),
+              count(totals.fragments, "unclocked fragment"),
+              count(totals.events, "linked event"),
+            ].join(" · "),
           ),
           text(
             "div",
@@ -268,8 +272,8 @@
       const meta = [
         piece.kind === "fragment" ? "no clock" : rates,
         ran,
-        `${piece.ownerIds.size} node${piece.ownerIds.size === 1 ? "" : "s"}`,
-        `${piece.eventIds.size} event${piece.eventIds.size === 1 ? "" : "s"}`,
+        count(piece.ownerIds.size, "node"),
+        count(piece.eventIds.size, "event"),
       ].filter(Boolean);
       const readings = text("div", "logic-toolbar-row", "");
       readings.appendChild(text("span", "logic-toolbar-label", "Reading"));
