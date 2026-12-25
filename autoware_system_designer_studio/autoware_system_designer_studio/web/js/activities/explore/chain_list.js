@@ -38,12 +38,30 @@
     return `${rateLabel(rates[0])}–${rateLabel(rates[rates.length - 1])}`;
   }
 
+  // Peer clocks and events a short title names before it counts the rest.
+  const NAMED = { peers: 3, events: 2 };
+
   // A title without the namespace its component already stands for: from the
-  // braces of peer clocks on, else its last two segments.
+  // braces of peer clocks on, else its last two segments. Of many peers the
+  // first is named and the rest counted, and so are the events they run.
   function shortTitle(title) {
-    const brace = title.indexOf("{");
-    if (brace >= 0) return title.slice(brace);
-    return title.split("/").slice(-2).join("/");
+    const last = (path) => path.split("/").slice(-2).join("/");
+    const open = title.indexOf("{");
+    const close = title.indexOf("}", open);
+    if (open < 0 || close < 0) return last(title);
+    const peers = title.slice(open + 1, close).split(",");
+    const rest = title.slice(close + 1);
+    const colon = rest.lastIndexOf(":");
+    const events = colon < 0 ? [] : rest.slice(colon + 1).split("|");
+    const braced =
+      peers.length > NAMED.peers
+        ? `{${last(peers[0])} +${peers.length - 1}}`
+        : `{${peers.join(",")}}`;
+    const run =
+      events.length > NAMED.events
+        ? `${events[0]} +${events.length - 1}`
+        : events.join("|");
+    return `${braced}${colon < 0 ? rest : rest.slice(0, colon + 1)}${run}`;
   }
 
   function plural(count, noun) {

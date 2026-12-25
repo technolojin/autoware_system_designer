@@ -155,4 +155,13 @@ test("rates read as one span and a title drops its namespace", () => {
     "{left,right}/lidar:scan",
   );
   assert.equal(shortTitle("/a/b/node +2"), "b/node +2");
+  // Many peers are counted behind the first, and so are their events.
+  assert.equal(
+    shortTitle("{/s/cam/c0,/s/cam/c1,/s/lidar/top/driver,/v2i/wrapper}:a|b|c"),
+    "{cam/c0 +3}:a +2",
+  );
+  assert.equal(
+    shortTitle("/s/{a,b,c,d}/lidar:decoder_0"),
+    "{a +3}/lidar:decoder_0",
+  );
 });

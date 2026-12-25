@@ -263,3 +263,29 @@ test("a measurement tells whether the clocks of a chain kept their rates", () =>
     null,
   );
 });
+
+test("a piece is told as a lens on the structure and found through an entity", () => {
+  const graph = system();
+  const model = new ChainModel(graph);
+  const lidar = model.get("/sense/lidar:scan");
+  const lens = model.lens(lidar);
+  assert.deepEqual(lens.boxes, lidar.ownerIds);
+  // The ports of the chain's port events, not its process events.
+  const ports = [...lidar.eventIds]
+    .map((id) => graph.events.get(id).port?.unique_id)
+    .filter(Boolean)
+    .map(String);
+  assert.ok(ports.length > 0);
+  assert.deepEqual([...lens.ports].sort(), ports.sort());
+
+  const keys = (pieces) => pieces.map((piece) => piece.key).sort();
+  const owner = [...lidar.ownerIds][0];
+  assert.ok(keys(model.throughEntity(owner)).includes("/sense/lidar:scan"));
+  // The root holds every entity, so every piece runs through it.
+  const root = [...graph.instances].find(([, entry]) => entry.depth === 0)[0];
+  assert.deepEqual(
+    keys(model.throughEntity(root)),
+    keys([...model.chains, ...model.fragments]),
+  );
+  assert.deepEqual(model.throughEntity("none"), []);
+});

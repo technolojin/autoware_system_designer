@@ -57,12 +57,14 @@ function build({ nodes, links = [] }) {
     typeof spec === "string" ? { name: spec, type: "cloud" } : spec;
   const children = nodes.map((node) => {
     const inPorts = (node.inputs || []).map(port).map(({ name, type }) => ({
+      unique_id: `${node.name}.port.in.${name}`,
       name,
       message_type: type,
       topic: `/${node.name}_${name}`,
       event: event(`${node.name}.in.${name}`, `input_${name}`, "on_input"),
     }));
     const outPorts = (node.outputs || []).map(port).map(({ name, type }) => ({
+      unique_id: `${node.name}.port.out.${name}`,
       name,
       message_type: type,
       topic: `/${node.name}_${name}`,

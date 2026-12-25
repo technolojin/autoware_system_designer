@@ -280,8 +280,10 @@
       this.flowOn = !window.matchMedia?.("(prefers-reduced-motion: reduce)")
         .matches;
       this.flowing = false;
-      // Boxes, ports and links the filter keeps, null without a filter.
+      // Boxes, ports and links the filter and the lens keep, null without
+      // either, and the lens: the ids of the entities and ports it keeps.
       this.kept = null;
+      this.lens = null;
       // Entities whose inside the limit leaves out, and parent id of every
       // entity in the structure, drawn or not.
       this.collapsedIds = new Set();
@@ -465,10 +467,37 @@
       this._applyFilter();
     }
 
+    // Dims every mark outside `lens`: its `boxes` are the ids of the entities
+    // that stay and its `ports` those of the ports. An entity not drawn
+    // stays as the nearest drawn entity around it, which stands for it with
+    // all its ports; a link stays between two ports that stay. With a filter
+    // set, what both keep stays. Null drops the lens.
+    setLens(lens) {
+      this.lens = lens
+        ? {
+            boxes: new Set([...lens.boxes].map(String)),
+            ports: new Set([...lens.ports].map(String)),
+          }
+        : null;
+      this._applyFilter();
+    }
+
     _applyFilter() {
       if (!this.scene) return;
       const words = this.filterText.toLowerCase().split(/\s+/).filter(Boolean);
-      this.kept = words.length ? this._keptBy(words) : null;
+      const sets = [
+        words.length ? this._keptBy(words) : null,
+        this.lens ? this._keptIn(this.lens) : null,
+      ].filter(Boolean);
+      this.kept =
+        sets.length < 2
+          ? sets[0] || null
+          : Object.fromEntries(
+              Object.entries(sets[0]).map(([kind, kept]) => [
+                kind,
+                new Set([...kept].filter((index) => sets[1][kind].has(index))),
+              ]),
+            );
       this.scene.dim(this.kept);
       this.minimap?.paint();
       this._requestDraw();
@@ -481,6 +510,7 @@
     filterMatches() {
       if (!this.kept || !this.scene) return null;
       const words = this.filterText.toLowerCase().split(/\s+/).filter(Boolean);
+      if (!words.length) return null;
       const named = (values) =>
         [...new Set(values.flat().filter(Boolean).map(String))]
           .filter((value) =>
@@ -544,6 +574,38 @@
           (kept.ports.has(from) && kept.ports.has(to))
         )
           kept.links.add(index);
+      });
+      return kept;
+    }
+
+    // Indices of the boxes, ports and links that stay with `lens`.
+    _keptIn(lens) {
+      const { boxes, ports, links, indexOf } = this.scene;
+      const kept = { boxes: new Set(), ports: new Set(), links: new Set() };
+      // Boxes drawn in place of entities of the lens they hold.
+      const standIns = new Set();
+      lens.boxes.forEach((id) => {
+        const index = this._drawnBox(id);
+        if (index === undefined) return;
+        kept.boxes.add(index);
+        if (boxes[index].id !== id) standIns.add(index);
+      });
+      ports.forEach((port, index) => {
+        if (lens.ports.has(String(port.id)) || standIns.has(port.box))
+          kept.ports.add(index);
+      });
+      [...kept.boxes].forEach((index) => {
+        for (
+          let parent = boxes[index].parent;
+          parent >= 0 && !kept.boxes.has(parent);
+          parent = boxes[parent].parent
+        )
+          kept.boxes.add(parent);
+      });
+      links.forEach((link, index) => {
+        const from = indexOf.ports.get(String(link.data?.from_port_id));
+        const to = indexOf.ports.get(String(link.data?.to_port_id));
+        if (kept.ports.has(from) && kept.ports.has(to)) kept.links.add(index);
       });
       return kept;
     }

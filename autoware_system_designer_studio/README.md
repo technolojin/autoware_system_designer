@@ -104,6 +104,14 @@ head over the drawing controls names the piece and lists its findings, each sele
 about. Links to the former logic and sequence diagrams (`?diagram=logic_diagram`,
 `?diagram=sequence_diagram`) open the view, the latter on its Time reading.
 
+The other diagrams of the activity lead to the chains. The inspector of an entity or of a port lists
+the chains through it under its source file, those that leave their node first, each opening in the
+chains view; past six the card counts the rest and opens the overview narrowed to the entity. A piece
+chosen in the chains view stays chosen on the node diagram as a lens: the entities and ports outside
+it are dimmed, a closed component standing for the nodes of the piece it holds, and a link stays
+between two ports that stay. A bar over the diagram controls names the piece, opens it in the chains
+view and drops the lens (`?chain=` cleared). With a search filter set, what both keep stays.
+
 The E/E activity draws an E/E architecture the system is declared for (`?architecture=`) from the
 record in the system's `deployment.json`, laid out from the record alone. Devices hosting an
 environment form the middle row, each with the interfaces its connections leave by; a device made

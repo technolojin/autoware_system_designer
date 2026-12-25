@@ -169,7 +169,7 @@
             const peripherals =
               (entity?.entity_type === "node" && gateways.get(entity.path)) ||
               [];
-            inspector.show(data, type, peripherals);
+            inspector.show(data, type, peripherals, entity);
             store.set("topic", topicOf(data, type));
             if (isEntity(entity))
               store.set("entity", SD.NamespaceTree.entityKey(entity));
@@ -391,6 +391,11 @@
       return module?.[method]?.(...args);
     }
 
+    // Whether the module shown has `method`.
+    function offers(method) {
+      return typeof module?.[method] === "function";
+    }
+
     // Fades what the words of `text` do not match on a module that filters.
     function setFilter(text) {
       filterText = String(text || "").trim();
@@ -410,6 +415,7 @@
       setLinkFlow,
       setFilter,
       send,
+      offers,
       onFilter: (listener) => filterListeners.push(listener),
       onLinkLoads: (listener) => linkLoadListeners.push(listener),
       canSaveImage,

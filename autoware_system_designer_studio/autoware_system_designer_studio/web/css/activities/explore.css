@@ -713,6 +713,40 @@
   color: var(--text-muted);
 }
 
+/* The chain a diagram of the structure is seen through. */
+.chain-lens {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  padding: 8px 16px;
+  border-bottom: 1px solid var(--border-color);
+  font-size: 12px;
+}
+
+.chain-lens[hidden] {
+  display: none;
+}
+
+.chain-lens-label {
+  color: var(--text-secondary);
+}
+
+.chain-lens-name {
+  flex: 1;
+  min-width: 0;
+  font-size: 12px;
+}
+
+.chain-lens-drop {
+  padding: 1px 6px;
+  border: 1px solid var(--border-color);
+  border-radius: 4px;
+  background: var(--bg-secondary);
+  color: var(--text-secondary);
+  font-size: 11px;
+  cursor: pointer;
+}
+
 .chain-drawing > summary {
   font-size: 11px;
   color: var(--text-secondary);

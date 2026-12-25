@@ -320,6 +320,30 @@
       );
     }
 
+    // What a drawing of the structure keeps of a piece: the ids of the
+    // entities its events lie in and of the ports its port events stand for.
+    lens(piece) {
+      const ports = new Set();
+      piece.eventIds.forEach((id) => {
+        const port = this.graph.events.get(id)?.port;
+        if (port?.unique_id) ports.add(String(port.unique_id));
+      });
+      return { boxes: new Set(piece.ownerIds), ports };
+    }
+
+    // The pieces through the entity `id`: those with an event of it or, for
+    // one that holds others, of an entity inside it.
+    throughEntity(id) {
+      const owners = new Set();
+      const visit = (instance) => {
+        if (!instance?.unique_id) return;
+        owners.add(String(instance.unique_id));
+        (instance.children || []).forEach(visit);
+      };
+      visit(this.graph.instances.get(String(id))?.data);
+      return this.through(owners);
+    }
+
     // The piece a stored key names. A key written before the design changed
     // may name a clock that has since joined other peers: the chain holding
     // that clock answers to it.

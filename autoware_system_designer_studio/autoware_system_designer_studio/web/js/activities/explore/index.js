@@ -9,8 +9,11 @@
 // lists the components the mode declares as subsystems, per compute unit, and
 // shows the selected one. The chains view is driven by the chain list over
 // its controls: the store's `chain` is the piece drawn, none the overview,
-// and `reading` the way it is drawn. With a daemon, the mode's measurement
-// follows the launches that record it.
+// and `reading` the way it is drawn. On a diagram of the structure the stored
+// piece is a lens: what lies outside it is dimmed, and a bar in the side
+// panel names it. The inspector of an entity or a port lists the chains
+// through it. With a daemon, the mode's measurement follows the launches that
+// record it.
 (function () {
   const SD = window.SD;
   const { element, section } = SD.widgets;
@@ -33,10 +36,48 @@
     history.replaceState(null, "", url.toString());
   }
 
+  // Chains an inspector card lists before it sums up the rest.
+  const CARD_CHAINS = 6;
+
+  // The chains of a mode, cut once from its structure; null for a mode whose
+  // structure did not load.
+  function chainModels(config) {
+    const cut = new Map(); // mode → { root, model }
+    return async function chainsOf(mode) {
+      const root = await SD.NamespaceTree.loadStructure(config.dataBase, mode);
+      if (!root) return null;
+      if (cut.get(mode)?.root !== root) {
+        const graph = new window.EventGraph();
+        graph.build(root);
+        cut.set(mode, { root, model: new window.ChainModel(graph) });
+      }
+      return cut.get(mode).model;
+    };
+  }
+
+  // The pieces through a selected element, chains that leave their node
+  // first and the larger before the smaller: those through an entity, or
+  // those holding the event of a port.
+  function piecesThrough(model, data, entity) {
+    const pieces = entity?.unique_id
+      ? model.throughEntity(entity.unique_id)
+      : data?.event?.unique_id
+        ? model.of(data.event.unique_id)
+        : [];
+    const rank = (piece) =>
+      piece.kind === "fragment" ? 2 : piece.trivial ? 1 : 0;
+    return [...pieces].sort(
+      (a, b) => rank(a) - rank(b) || b.eventIds.size - a.eventIds.size,
+    );
+  }
+
   // Inspector view: the selected element's info cards, or, when nothing is selected, the
   // shown system's with its definition file and a prompt.
   // A gateway node gets a card of its peripherals, each opening in the E/E view.
-  function inspectorView(slot, config, openPeripheral) {
+  // An entity or a port gets a card of the chains through it, `chains.of()`
+  // giving the mode's chains or null where the card is not shown; a chain
+  // opens through `chains.open(key)`, the rest through `chains.openAll()`.
+  function inspectorView(slot, config, openPeripheral, chains) {
     const empty = element(
       "p",
       "panel-empty",
@@ -58,11 +99,59 @@
       );
     }
     showSystem();
+    // Counts what is shown: a card that comes late is for the latest only.
+    let shown = 0;
+    async function showChains(data, entity) {
+      const turn = shown;
+      const model = await chains?.of();
+      if (!model || turn !== shown) return;
+      const pieces = piecesThrough(model, data, entity);
+      if (!pieces.length) return;
+      const { rowOf } = SD.activities.explore.chainList;
+      const card = element("div", "info-card");
+      card.appendChild(element("div", "info-title", "Chains"));
+      pieces.slice(0, CARD_CHAINS).forEach((piece) => {
+        const row = rowOf(piece);
+        const button = element("button", "link-button", row.title);
+        button.type = "button";
+        button.title = `${row.detail}\nOpen in the chains view`;
+        button.addEventListener("click", () => chains.open(piece.key));
+        const line = element("div", "info-row");
+        line.append(
+          element("span", "info-label", row.rate || "no clock"),
+          button,
+        );
+        card.appendChild(line);
+      });
+      if (pieces.length > CARD_CHAINS) {
+        const more = element(
+          "button",
+          "link-button",
+          `${pieces.length - CARD_CHAINS} more in the chain list`,
+        );
+        more.type = "button";
+        more.addEventListener("click", () => chains.openAll());
+        const line = element("div", "info-row");
+        line.append(element("span", "info-label", ""), more);
+        card.appendChild(line);
+      }
+      // Under the card of the source file, over the facts of the element.
+      const first = infoPanel.firstElementChild;
+      if (first) first.after(card);
+      else infoPanel.appendChild(card);
+    }
     return {
-      reset: showSystem,
-      show(data, type, peripherals = []) {
+      reset() {
+        shown += 1;
+        showSystem();
+      },
+      show(data, type, peripherals = [], entity = null) {
+        shown += 1;
         empty.hidden = true;
         SD.InfoPanel.render(infoPanel, data, type);
+        showChains(data, entity).catch((error) =>
+          console.warn("explore chains:", error),
+        );
         if (!peripherals.length) return;
         const card = element("div", "info-card");
         card.appendChild(element("div", "info-title", "Gateway of"));
@@ -299,6 +388,31 @@
     return { pane, slot };
   }
 
+  // Bar of the chain a diagram of the structure is seen through: its name,
+  // which opens it in the chains view, and a button that drops it. Hidden
+  // while no chain is the lens.
+  function chainLensBar(open, drop) {
+    const bar = element("div", "chain-lens");
+    const name = element("button", "link-button chain-lens-name");
+    name.type = "button";
+    name.addEventListener("click", open);
+    const clear = element("button", "chain-lens-drop", "clear");
+    clear.type = "button";
+    clear.title = "Show the diagram without the chain";
+    clear.addEventListener("click", drop);
+    bar.append(element("span", "chain-lens-label", "Chain"), name, clear);
+    bar.hidden = true;
+    return {
+      bar,
+      // The piece the diagram is seen through, null for none.
+      show(piece) {
+        bar.hidden = !piece;
+        name.textContent = piece?.title || "";
+        name.title = piece ? "Open in the chains view" : "";
+      },
+    };
+  }
+
   SD.workbench.registerActivity({
     id: "explore",
     title: "Explore",
@@ -344,9 +458,19 @@
       }
       const controls = diagramControls();
       const chains = chainList(config, store);
+      const chainsOf = chainModels(config);
       const host = diagramHost(
         main,
-        inspectorView(inspector, config, openPeripheral),
+        inspectorView(inspector, config, openPeripheral, {
+          // The chains view lists the chains through its selection itself.
+          of: () =>
+            store.get("diagram") === CHAINS_VIEW
+              ? null
+              : chainsOf(store.get("mode")),
+          open: (key) =>
+            store.navigate({ diagram: CHAINS_VIEW, chain: key, reading: "" }),
+          openAll: () => store.navigate({ diagram: CHAINS_VIEW, chain: "" }),
+        }),
         config,
         store,
         openPeripheral,
@@ -428,7 +552,38 @@
       const stack = element("div", "explore-side-stack");
       const foot = element("div", "explore-side-foot");
       const subsystems = subsystemSelector(config, store);
-      side.append(chains.pane, controls.pane, stack, subsystems, foot);
+      const lens = chainLensBar(
+        () => store.navigate({ diagram: CHAINS_VIEW }),
+        () => store.set("chain", ""),
+      );
+      side.append(
+        chains.pane,
+        lens.bar,
+        controls.pane,
+        stack,
+        subsystems,
+        foot,
+      );
+
+      // A diagram of the structure is seen through the stored piece: what
+      // lies outside it is dimmed. The chains view draws the piece itself.
+      let lensTurn = 0;
+      async function applyLens() {
+        const turn = ++lensTurn;
+        const key = store.get("chain");
+        const model =
+          key && store.get("diagram") !== CHAINS_VIEW
+            ? await chainsOf(store.get("mode"))
+            : null;
+        if (turn !== lensTurn) return;
+        const piece = model?.resolve(key) || null;
+        host.send("setLens", piece ? model.lens(piece) : null);
+        lens.show(host.offers("setLens") ? piece : null);
+      }
+      const followLens = () =>
+        applyLens().catch((error) => console.warn("explore lens:", error));
+      host.onLoad(followLens);
+      store.onChange("chain", followLens);
       const panes = SD.widgets.stackSplit(stack, "explore.componentShare");
       panes.upper.classList.add("component-pane");
       panes.lower.classList.add("search-pane");
