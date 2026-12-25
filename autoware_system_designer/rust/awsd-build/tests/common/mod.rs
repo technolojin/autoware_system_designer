@@ -16,6 +16,8 @@
 
 #![allow(dead_code)]
 
+pub mod pipeline_harness;
+
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -41,6 +43,11 @@ impl TempDir {
         }
         std::fs::write(&path, content).expect("file");
         path.to_str().expect("path").to_string()
+    }
+
+    /// The directory itself.
+    pub fn root(&self) -> &Path {
+        &self.0
     }
 
     pub fn path(&self, relative: &str) -> String {

@@ -27,7 +27,7 @@ use std::time::Duration;
 use awsd_base::log;
 
 use crate::args::Stop;
-use crate::python::{os_error, PyError};
+use crate::python::{mkdir_parents, os_error, path_parent, PyError};
 
 /// Help of the `--log-file` option every build command takes.
 pub const LOG_FILE_HELP: &str = "File the output is also written to; the terminal then shows errors alone";
@@ -55,6 +55,7 @@ fn log_file_argument(arguments: &[String]) -> Option<&str> {
 pub fn open_log_file(arguments: &[String]) -> Result<bool, PyError> {
     match log_file_argument(arguments) {
         Some(path) => {
+            mkdir_parents(&path_parent(path))?;
             log::set_log_file(Path::new(path), false, false).map_err(|error| os_error(&error, path))?;
             Ok(true)
         }
@@ -100,7 +101,7 @@ pub fn uncaught(error: &PyError) -> i32 {
 
 /// Return code of a child as `subprocess` gives it: the exit code, or the negative number of the signal that
 /// ended it.
-fn return_code(status: ExitStatus) -> i32 {
+pub fn return_code(status: ExitStatus) -> i32 {
     #[cfg(unix)]
     {
         use std::os::unix::process::ExitStatusExt;

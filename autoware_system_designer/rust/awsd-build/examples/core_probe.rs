@@ -23,7 +23,8 @@ use awsd_base::json::{self, JsonStyle};
 use awsd_base::log;
 use awsd_base::{Error, Map, Result, Value};
 use awsd_build::builder::parameters::parameter_set_applier::warn_unmatched_entries;
-use awsd_build::deploy::{deployment_config, DeploymentBuilder};
+use awsd_build::deploy::DeploymentBuilder;
+use awsd_build::deployment_process::deployment_config;
 
 struct Arguments {
     positional: Vec<String>,

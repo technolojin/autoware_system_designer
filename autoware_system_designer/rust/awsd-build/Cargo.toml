@@ -13,6 +13,7 @@ awsd-base.workspace = true
 awsd-schema.workspace = true
 awsd-model.workspace = true
 awsd-export.workspace = true
+awsd-generate.workspace = true
 indexmap.workspace = true
 regex.workspace = true
 sha2.workspace = true

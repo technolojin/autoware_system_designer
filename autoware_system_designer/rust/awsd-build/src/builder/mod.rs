@@ -14,6 +14,7 @@
 
 //! Builder of a deployment: parameters, compute units.
 
+pub mod component_subsystems;
 pub mod compute_units;
 pub mod config;
 pub mod deployment_instance;

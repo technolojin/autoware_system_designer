@@ -317,6 +317,15 @@ fn matches_named(selector: &Selector, record: &TopicRecord, domain: Option<&str>
 /// holding a matching reference beside the missing one fails or not by that order; here it always fails.
 fn unnamed_reference_error(selector: &Selector, records: &[Rc<TopicRecord>], domain: Option<&str>) -> Result<()> {
     let error = || Error::unexpected_class("TypeError", "expected string or bytes-like object, got 'NoneType'");
+    let holds_unnamed = |record: &Rc<TopicRecord>| {
+        [&record.within, &record.outputs_of, &record.inputs_of]
+            .iter()
+            .any(|references| references.contains(UNNAMED_REFERENCE))
+    };
+    if !records.iter().any(holds_unnamed) {
+        // No record holds a component without a name, so no condition reads its reference.
+        return Ok(());
+    }
     for record in records {
         if matches_named(selector, record, domain).is_none() {
             return Err(error());

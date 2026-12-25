@@ -12,90 +12,47 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Build of a deployment: the workspace is parsed, every mode of the target system is built into its instance
-//! tree, and the system structure of each mode is exported.
+//! Deployment pipeline orchestrator.
 //!
-//! This holds the build up to the per-mode system structures: target resolution, peripheral arguments, the
-//! mode builds with their stage snapshots, and the structure files.
+//! `DeploymentBuilder::build` parses the workspace, builds every mode, exports the system-structure JSON, and
+//! returns `BuildArtifacts`, the complete input of every generation step in `generator::pipeline`.
 
 use std::cell::RefCell;
+use std::collections::BTreeSet;
 use std::rc::Rc;
 
 use awsd_base::paths::{canonical_path, export_path, is_within};
-use awsd_base::yaml::{self, Flavor};
-use awsd_base::{ospath, Error, ErrorKind, Logger, Map, Result, SourceLocation, Value};
+use awsd_base::{log, ospath, pyfmt, Error, ErrorKind, Logger, Map, Result, SourceLocation, Value};
+use awsd_export::artifacts::{deploy_argument_names, save_artifacts_manifest, BuildArtifacts};
 use awsd_export::common::export_layout::ExportLayout;
+use awsd_export::structure::component_interface::component_subsystem_records;
 use awsd_export::structure::json_io::{extract_system_structure_data, launcher_compute_units, save_system_structure};
 use awsd_export::structure::launcher_args::launcher_var_names;
 use awsd_model::common::deployment_config::DeploymentConfig;
-use awsd_model::model::config::{Config, SystemConfig};
-use awsd_model::model::fields;
+use awsd_model::model::config::{Config, SystemConfig, EXPERIMENTAL_FILE_SUFFIXES};
+use awsd_model::model::fields::{self, PyError};
 use awsd_model::parser::data_validator::split_package_qualifier;
-use awsd_model::parser::yaml_parser::read_text;
-use awsd_model::registry::config_registry::{ConfigRegistry, RegistryOptions};
+use awsd_model::registry::config_registry::{format_duplicate_report, ConfigRegistry, RegistryOptions};
+use awsd_model::subsystem::reader::{KIND_SUBSYSTEM, SUBSYSTEM_SUFFIX};
 use awsd_model::subsystem::system::subsystem_record;
 use awsd_model::workspace::manifest::load_workspace_manifest;
 use awsd_model::workspace::target::{parse_build_target, target_system_config, BuildTarget};
-use indexmap::IndexMap;
+use indexmap::{IndexMap, IndexSet};
 
+use crate::builder::component_subsystems::component_subsystem_files;
+use crate::builder::compute_units::{deployment_compute_unit_records, warn_default_communication_domains};
 use crate::builder::deployment_instance::DeploymentInstance;
-use crate::builder::ee_architecture::peripheral_arguments;
+use crate::builder::ee_architecture::{
+    peripheral_arguments, registry_device_lookup, resolve_ee_architecture, EeError, EeResult,
+};
 use crate::builder::export::instance_to_json::{collect_system_structure, save_system_structure_snapshot};
 use crate::builder::instances::node_groups::external_containers;
 use crate::builder::modes::{apply_mode_configuration, select_modes};
-use crate::builder::parameters::parameter_set_applier::ParameterSetEntry;
+use crate::builder::parameters::parameter_set_applier::{warn_unmatched_entries, ParameterSetEntry};
 
 static LOGGER: Logger = Logger::new("autoware_system_designer.deploy");
-static PROCESS_LOGGER: Logger = Logger::new("autoware_system_designer.deployment_process");
 
-/// The `workspace` list of a workspace.yaml; None without a file, a list or a readable document.
-pub fn load_workspace_config(workspace_yaml: Option<&str>) -> Result<Option<Vec<Value>>> {
-    let Some(workspace_yaml) = workspace_yaml.filter(|path| !path.is_empty()) else {
-        return Ok(None);
-    };
-    if !ospath::is_file(workspace_yaml) {
-        return Ok(None);
-    }
-    let text = match read_text(workspace_yaml) {
-        Ok(text) => text,
-        Err(error) => {
-            PROCESS_LOGGER.warning(format!("Failed to read workspace.yaml '{workspace_yaml}': {error}"));
-            return Ok(None);
-        }
-    };
-    let data = match yaml::load(&text, Flavor::Safe) {
-        Ok(data) => data,
-        Err(error) => {
-            PROCESS_LOGGER.warning(format!(
-                "Failed to read workspace.yaml '{workspace_yaml}': {}",
-                error.message
-            ));
-            return Ok(None);
-        }
-    };
-    let data = if data.truthy() { data } else { Value::Map(Map::new()) };
-    match fields::get_or_null(&data, "workspace")? {
-        Value::List(workspace_list) => Ok(Some(workspace_list.clone())),
-        _ => Ok(None),
-    }
-}
-
-/// The configuration of a deployment build, as the deployment process makes it from its arguments.
-pub fn deployment_config(
-    deployment_file: &str,
-    manifest_dir: &str,
-    output_root_dir: &str,
-    workspace_yaml: Option<&str>,
-    package_name: Option<&str>,
-) -> Result<DeploymentConfig> {
-    let mut deploy_config = DeploymentConfig::from_env()?;
-    deploy_config.deployment_file = deployment_file.to_string();
-    deploy_config.manifest_dir = manifest_dir.to_string();
-    deploy_config.output_root_dir = output_root_dir.to_string();
-    deploy_config.workspace_config = load_workspace_config(workspace_yaml)?;
-    deploy_config.deployment_package_name = package_name.filter(|name| !name.is_empty()).map(str::to_string);
-    Ok(deploy_config)
-}
+pub const EE_ARCHITECTURE_SUFFIX: &str = ".ee_architecture";
 
 /// Outcome of building one mode of a system.
 #[derive(Default)]
@@ -118,34 +75,6 @@ pub struct ModeBuildResult {
     pub read_files: Vec<String>,
 }
 
-/// What the mode builds of one deployment share: where the exports go and what the target declares.
-pub struct BuildContext {
-    pub layout: ExportLayout,
-    /// Base for tokenized paths in the export files; None when the export tree sits outside the workspace.
-    pub workspace_root: Option<String>,
-    pub system_file: String,
-    pub deployment_package_name: Option<String>,
-    pub argument_names: Vec<String>,
-    pub deploy_variants: Vec<Value>,
-    pub default_mode: String,
-    /// Launch-file interface of a subsystem target; None for a system.
-    pub subsystem: Option<Value>,
-    /// Stage snapshots of each mode, by mode and step.
-    pub system_structure_snapshots: IndexMap<String, IndexMap<String, Value>>,
-}
-
-impl BuildContext {
-    pub fn name(&self) -> &str {
-        self.layout.system_name()
-    }
-}
-
-/// The built modes of a deployment, in build order.
-pub struct ModeBuilds {
-    pub context: BuildContext,
-    pub results: Vec<ModeBuildResult>,
-}
-
 /// `str(Path(path).parent)`.
 fn parent(path: &str) -> String {
     let path = ospath::pathlib_str(path);
@@ -162,13 +91,22 @@ fn part_count(path: &str) -> usize {
     usize::from(path.starts_with('/')) + path.split('/').filter(|part| !part.is_empty() && *part != ".").count()
 }
 
+/// A build that failed, with the registry it read: failure hints read the registry when the build aborts.
+#[derive(Debug)]
+pub struct BuildFailure {
+    pub error: Box<Error>,
+    pub config_registry: Option<Rc<ConfigRegistry>>,
+}
+
 /// Parse the workspace, build every mode, and export the system structure.
 pub struct DeploymentBuilder {
     pub deploy_config: DeploymentConfig,
-    pub config_registry: Option<ConfigRegistry>,
+    pub config_registry: Option<Rc<ConfigRegistry>>,
     package_paths: IndexMap<String, String>,
     workspace_root: Option<String>,
     target: Option<BuildTarget>,
+    /// Undefined `$(var ...)` references per mode: name -> source locations.
+    pub undefined_variables: IndexMap<String, IndexMap<String, Vec<String>>>,
     /// Parameter set entries of every mode, with whether a mode has a target node.
     pub parameter_set_entries: IndexMap<ParameterSetEntry, bool>,
     /// Defects of the domain bridges of each mode.
@@ -177,8 +115,10 @@ pub struct DeploymentBuilder {
     pub defaulted_compute_units: IndexMap<String, String>,
     /// Values holding `$(command ...)`, by source location, over every mode.
     pub command_uses: IndexMap<String, String>,
-    /// Undefined `$(var ...)` references per mode: name -> source locations.
-    pub undefined_variables: IndexMap<String, IndexMap<String, Vec<String>>>,
+    /// Built system structure of each mode.
+    structures: IndexMap<String, Value>,
+    /// System configuration each mode was built from.
+    mode_configs: IndexMap<String, Rc<Config>>,
 }
 
 impl DeploymentBuilder {
@@ -189,11 +129,13 @@ impl DeploymentBuilder {
             package_paths: IndexMap::new(),
             workspace_root: None,
             target: None,
+            undefined_variables: IndexMap::new(),
             parameter_set_entries: IndexMap::new(),
             domain_bridge_issues: IndexMap::new(),
             defaulted_compute_units: IndexMap::new(),
             command_uses: IndexMap::new(),
-            undefined_variables: IndexMap::new(),
+            structures: IndexMap::new(),
+            mode_configs: IndexMap::new(),
         }
     }
 
@@ -207,17 +149,45 @@ impl DeploymentBuilder {
         &self.package_paths
     }
 
+    /// The registry of the build; the failure of a build that has none yet.
+    fn registry(&self) -> Result<&Rc<ConfigRegistry>> {
+        self.config_registry
+            .as_ref()
+            .ok_or_else(|| Error::unexpected("the build target is not resolved"))
+    }
+
+    /// Build the deployment up to its artifacts and their manifest.
+    ///
+    /// When the build fails the builder keeps the registry it read, for the failure hints.
+    pub fn build(&mut self) -> Result<BuildArtifacts> {
+        let (system_config, mut artifacts) = self.build_mode_structures()?;
+        self.resolve_ee_architectures(&system_config, &mut artifacts)?;
+        self.check_used_duplicates()?;
+        self.check_undefined_variables(&artifacts)?;
+        warn_unmatched_entries(&self.parameter_set_entries);
+        warn_default_communication_domains(&self.defaulted_compute_units);
+        self.check_domain_bridge_issues()?;
+        self.report_command_substitutions();
+        self.collect_package_resolution(&mut artifacts)?;
+        save_artifacts_manifest(&artifacts)?;
+        Ok(artifacts)
+    }
+
     /// Resolve the target and build every mode of its system, up to the exported system structures.
-    pub fn build_mode_instances(&mut self) -> Result<ModeBuilds> {
+    pub fn build_mode_instances(&mut self) -> Result<BuildArtifacts> {
+        self.build_mode_structures().map(|(_, artifacts)| artifacts)
+    }
+
+    fn build_mode_structures(&mut self) -> Result<(SystemConfig, BuildArtifacts)> {
         let (system_config, deploy_variants) = self.resolve_target()?;
         let Some(system_config) = system_config.as_system() else {
             return Err(Error::unexpected("the build target is no system"));
         };
         let system_config = Self::with_peripheral_arguments(system_config)?;
-        let mut context = self.init_context(&system_config, deploy_variants)?;
-        Self::check_deploy_arguments(&context)?;
-        let results = self.build_modes(&system_config, &mut context)?;
-        Ok(ModeBuilds { context, results })
+        let mut artifacts = self.init_artifacts(&system_config, deploy_variants)?;
+        Self::check_deploy_arguments(&artifacts)?;
+        self.build_modes(&system_config, &mut artifacts)?;
+        Ok((system_config, artifacts))
     }
 
     /// Load YAML manifests and resolve the target system config.
@@ -231,7 +201,7 @@ impl DeploymentBuilder {
             .clone()
             .filter(|anchor_dir| !anchor_dir.is_empty())
             .or_else(|| Self::anchor_from_input(&deploy_config.deployment_file));
-        let config_registry = &*self.config_registry.insert(ConfigRegistry::new(
+        let config_registry = &**self.config_registry.insert(Rc::new(ConfigRegistry::new(
             &manifest.design_files,
             RegistryOptions {
                 package_paths: manifest.package_paths.clone(),
@@ -241,7 +211,7 @@ impl DeploymentBuilder {
                 strict: deploy_config.strict,
                 anchor_dir,
             },
-        )?);
+        )?));
         config_registry.set_deployment_package_name(
             deploy_config
                 .deployment_package_name
@@ -324,24 +294,35 @@ impl DeploymentBuilder {
         Ok(())
     }
 
-    /// Where the exports of the target go and what the target declares.
-    pub fn init_context(&self, system_config: &SystemConfig, deploy_variants: Vec<Value>) -> Result<BuildContext> {
+    /// The artifacts of the target before any mode is built: where the exports go and what the target declares.
+    pub fn init_artifacts(&self, system_config: &SystemConfig, deploy_variants: Vec<Value>) -> Result<BuildArtifacts> {
         let layout = ExportLayout::new(self.deploy_config.output_root_dir.as_str(), system_config.name.as_str())?;
         let subsystem = self.target.as_ref().and_then(|target| target.subsystem.as_ref());
-        Ok(BuildContext {
+        let subsystem_record = match subsystem.map(subsystem_record) {
+            Some(Value::Map(record)) => Some(record),
+            _ => None,
+        };
+        let config_registry = self.config_registry.as_ref();
+        let workspace_root = self.export_workspace_root();
+        let mut artifacts = BuildArtifacts::new(
             layout,
-            workspace_root: self.export_workspace_root(),
-            system_file: system_config.file_path.display().to_string(),
-            deployment_package_name: self
-                .config_registry
-                .as_ref()
-                .and_then(ConfigRegistry::deployment_package_name),
-            argument_names: Self::collect_system_argument_names(system_config),
+            system_config.file_path.display().to_string(),
+            ospath::realpath(&ospath::pathlib_str(&self.deploy_config.output_root_dir)),
+            config_registry.and_then(|registry| registry.deployment_package_name()),
+            Self::collect_system_argument_names(system_config),
             deploy_variants,
-            default_mode: "default".to_string(),
-            subsystem: subsystem.map(subsystem_record),
-            system_structure_snapshots: IndexMap::new(),
-        })
+        );
+        if subsystem.is_some() {
+            artifacts.kind = KIND_SUBSYSTEM.to_string();
+        }
+        artifacts.subsystem = subsystem_record;
+        artifacts.subsystem_config = subsystem.cloned();
+        artifacts.workspace_root = workspace_root;
+        if let Some(registry) = config_registry {
+            artifacts.file_package_map = registry.file_package_map.clone();
+        }
+        artifacts.config_registry = config_registry.cloned();
+        Ok(artifacts)
     }
 
     /// Copy of the system declaring a system argument for each node parameter a peripheral takes from the E/E
@@ -392,6 +373,98 @@ impl DeploymentBuilder {
         Ok(system_config)
     }
 
+    /// Resolve the E/E architectures the deployments table lists; one that fails warns and is left out.
+    fn resolve_ee_architectures(&self, system_config: &SystemConfig, artifacts: &mut BuildArtifacts) -> Result<()> {
+        let listed: &[String] = self
+            .target
+            .as_ref()
+            .map_or(&[], |target| target.ee_architectures.as_slice());
+        let duplicates: BTreeSet<&str> = listed
+            .iter()
+            .filter(|name| listed.iter().filter(|other| other == name).count() > 1)
+            .map(String::as_str)
+            .collect();
+        if !duplicates.is_empty() {
+            let duplicates: Vec<&str> = duplicates.into_iter().collect();
+            LOGGER.warning(format!(
+                "E/E architecture(s) {} are listed more than once in the deployments table",
+                pyfmt::str_list_repr(&duplicates)
+            ));
+        }
+        let names: IndexSet<String> = listed
+            .iter()
+            .map(|name| name.strip_suffix(EE_ARCHITECTURE_SUFFIX).unwrap_or(name).to_string())
+            .collect();
+        if !names.is_empty() {
+            let registry = self.registry()?;
+            let local = ConfigRegistry::new(
+                &self.local_ee_design_files()?,
+                RegistryOptions {
+                    package_paths: registry.package_paths.clone(),
+                    file_package_map: registry.file_package_map.clone(),
+                    ..RegistryOptions::default()
+                },
+            )?;
+            let mode_configs: Vec<&SystemConfig> = self
+                .mode_configs
+                .values()
+                .filter_map(|config| config.as_system())
+                .collect();
+            for name in &names {
+                let resolve = || -> EeResult<Value> {
+                    let config = local.get_ee_architecture(name, None)?;
+                    let Config::EeArchitecture(architecture) = &*config else {
+                        return Err(Error::unexpected("the registry gave no E/E architecture").into());
+                    };
+                    let lookup = registry_device_lookup(&local);
+                    resolve_ee_architecture(
+                        architecture,
+                        system_config,
+                        Some(&lookup),
+                        Some(&self.structures),
+                        Some(&mode_configs),
+                    )
+                };
+                match resolve() {
+                    Ok(record) => artifacts.ee_architectures.push(record),
+                    Err(error) if error.is_validation() => {
+                        LOGGER.warning(format!(
+                            "E/E architecture '{name}' is left out of the build: {}",
+                            error.message()
+                        ));
+                    }
+                    // experimental format: a malformed description never fails the build
+                    Err(error) => {
+                        LOGGER.warning(format!(
+                            "E/E architecture '{name}' is left out of the build: malformed description ({}: {})",
+                            error.class_name(),
+                            error.message()
+                        ));
+                        LOGGER.debug("E/E architecture resolution failure");
+                    }
+                }
+            }
+        }
+        Self::bind_deploy_architectures(artifacts, system_config, &names).map_err(EeError::into)
+    }
+
+    /// E/E architecture and device files of the package holding the deployments table.
+    ///
+    /// They are local to that package, like the deployments table, and never looked up across the workspace.
+    fn local_ee_design_files(&self) -> Result<Vec<String>> {
+        let root = self.deployment_package_root()?;
+        let mut files = Vec::new();
+        for suffix in EXPERIMENTAL_FILE_SUFFIXES {
+            rglob_suffix(&root, suffix, &mut files);
+        }
+        files.sort();
+        LOGGER.debug(format!(
+            "E/E design files of package '{root}': {}",
+            pyfmt::str_list_repr(&files)
+        ));
+        Ok(files)
+    }
+
     /// Registered package whose directory holds a file, the innermost one; None when none does.
     fn containing_package(package_paths: &IndexMap<String, String>, file_path: &str) -> Option<String> {
         let file_path = canonical_path(file_path);
@@ -406,6 +479,124 @@ impl DeploymentBuilder {
             }
         }
         innermost.map(|(name, _)| name.to_string())
+    }
+
+    /// Package directory of the deployments table: the registered package containing it, else the nearest
+    /// directory with a package.xml, else the table's own directory.
+    fn deployment_package_root(&self) -> Result<String> {
+        let table = ospath::pathlib_str(&canonical_path(&self.deploy_config.deployment_file));
+        let mut innermost: Option<(String, usize)> = None;
+        for path in self.registry()?.package_paths.values() {
+            if path.is_empty() || !is_within(&table, &canonical_path(path)) {
+                continue;
+            }
+            let directory = ospath::pathlib_str(&canonical_path(path));
+            let depth = part_count(&directory);
+            if innermost.as_ref().map_or(true, |(_, best)| depth > *best) {
+                innermost = Some((directory, depth));
+            }
+        }
+        if let Some((directory, _)) = innermost {
+            return Ok(directory);
+        }
+        let mut directory = parent(&table);
+        loop {
+            if ospath::is_file(&ospath::join2(&directory, "package.xml")) {
+                return Ok(directory);
+            }
+            let above = parent(&directory);
+            if above == directory {
+                break;
+            }
+            directory = above;
+        }
+        Ok(parent(&table))
+    }
+
+    /// Set the peripheral arguments of each deploy from the E/E architecture it names.
+    ///
+    /// A deploy naming an architecture the build has no record of keeps no architecture and binds the arguments
+    /// by hand; an argument the deploy sets itself keeps the deploy's value.
+    fn bind_deploy_architectures(
+        artifacts: &mut BuildArtifacts,
+        system_config: &SystemConfig,
+        names: &IndexSet<String>,
+    ) -> EeResult<()> {
+        let mut records: IndexMap<Value, Value> = IndexMap::new();
+        for record in &artifacts.ee_architectures {
+            records.insert(fields::item(record, "name")?.clone(), record.clone());
+        }
+        let bound: BTreeSet<String> = peripheral_arguments(&system_config.peripherals)?
+            .into_iter()
+            .map(|entry| entry.argument)
+            .collect();
+        let bound: Vec<String> = bound.into_iter().collect();
+        let listed: Vec<&str> = names.iter().map(String::as_str).collect();
+        for deploy_item in artifacts.deploy_variants.iter_mut() {
+            let Value::Map(deploy_item) = deploy_item else {
+                return Err(PyError::attribute(deploy_item, "pop").into());
+            };
+            let deploy_name = deploy_item.get("name").map_or("None".to_string(), Value::py_str);
+            let mut name = match deploy_item.remove("ee_architecture") {
+                None | Some(Value::Null) => None,
+                Some(Value::Str(name)) => Some(name.strip_suffix(EE_ARCHITECTURE_SUFFIX).unwrap_or(&name).to_string()),
+                Some(other) => return Err(PyError::attribute(&other, "removesuffix").into()),
+            };
+            if let Some(named) = &name {
+                if !records.contains_key(&Value::from(named.as_str())) {
+                    let reason = if names.contains(named) {
+                        "failed to resolve".to_string()
+                    } else {
+                        format!("the deployments table does not list {}", pyfmt::str_list_repr(&listed))
+                    };
+                    LOGGER.warning(format!(
+                        "Deployment '{deploy_name}' names E/E architecture '{named}', which {reason}"
+                    ));
+                    name = None;
+                }
+            }
+            let Some(name) = name else {
+                if !bound.is_empty() {
+                    LOGGER.warning(format!(
+                        "Deployment '{deploy_name}' has no E/E architecture; its launches bind argument(s) {} by hand",
+                        pyfmt::str_list_repr(&bound)
+                    ));
+                }
+                continue;
+            };
+            deploy_item.insert("ee_architecture", name.as_str());
+            let mut arguments = match deploy_item.get("arguments") {
+                Some(arguments) if arguments.truthy() => fields::iterate(arguments)?,
+                _ => Vec::new(),
+            };
+            let given: Vec<Value> = arguments
+                .iter()
+                .filter(|argument| argument.is_map())
+                .map(|argument| argument.get("name").cloned().unwrap_or(Value::Null))
+                .collect();
+            let Some(record) = records.get(&Value::from(name.as_str())) else {
+                continue;
+            };
+            for peripheral in fields::iterate(fields::item(record, "peripherals")?)? {
+                for parameter in fields::iterate(fields::item(&peripheral, "parameters")?)? {
+                    let argument = fields::item(&parameter, "argument")?;
+                    if given.contains(argument) {
+                        LOGGER.warning(format!(
+                            "Deployment '{deploy_name}' sets argument '{}', which E/E architecture '{name}' sets; \
+                             the deployment's value is kept",
+                            argument.py_str()
+                        ));
+                        continue;
+                    }
+                    let mut entry = Map::new();
+                    entry.insert("name", argument.clone());
+                    entry.insert("value", fields::item(&parameter, "resolved")?.clone());
+                    arguments.push(Value::Map(entry));
+                }
+            }
+            deploy_item.insert("arguments", Value::List(arguments));
+        }
+        Ok(())
     }
 
     /// Token base for exported paths; None when the export tree sits outside the workspace.
@@ -455,19 +646,17 @@ impl DeploymentBuilder {
         &self,
         mode_name: &Value,
         system_config: &SystemConfig,
-        context: &BuildContext,
+        artifacts: &BuildArtifacts,
         result: &mut ModeBuildResult,
     ) -> Result<()> {
-        let Some(config_registry) = self.config_registry.as_ref() else {
-            return Err(Error::unexpected("the build target is not resolved"));
-        };
+        let config_registry = self.registry()?;
         let mode_config = apply_mode_configuration(system_config, mode_name)?;
         let mode_suffix = if mode_name.truthy() {
             format!("_{}", mode_name.py_str())
         } else {
             String::new()
         };
-        let instance = DeploymentInstance::new(&format!("{}{mode_suffix}", context.name()))?;
+        let instance = DeploymentInstance::new(&format!("{}{mode_suffix}", artifacts.name()))?;
         result.instance = Some(instance.clone());
         config_registry.start_recording_files();
         config_registry.record_file(&system_config.file_path.display().to_string());
@@ -478,7 +667,7 @@ impl DeploymentBuilder {
         let mode_key = result.mode_key.clone();
         let snapshot_callback = |step: &str, error: Option<&Error>| -> Result<()> {
             let snapshot_path = export_path(
-                &context.layout.system_structure_dir(),
+                &artifacts.layout.system_structure_dir(),
                 &[&format!("{mode_key}_{step}.json")],
             )?;
             if error.is_none() && !stage_snapshots {
@@ -491,11 +680,11 @@ impl DeploymentBuilder {
             let payload = save_system_structure_snapshot(
                 &snapshot_path,
                 &instance,
-                context.name(),
+                artifacts.name(),
                 &mode_key,
                 step,
                 error,
-                context.workspace_root.as_deref(),
+                artifacts.workspace_root.as_deref(),
             )?;
             snapshot_store.borrow_mut().insert(step.to_string(), payload);
             Ok(())
@@ -505,15 +694,15 @@ impl DeploymentBuilder {
             config_registry,
             &self.package_paths,
             Some(&snapshot_callback),
-            &Self::domain_bridge_config_dir(context, &result.mode_key),
+            &Self::domain_bridge_config_dir(artifacts, &result.mode_key),
         );
         result.snapshots = snapshot_store.into_inner();
         result.system_config = instance.system_config();
         outcome?;
         result.read_files = config_registry.recorded_files();
-        result.structure = self.export_mode_structure(&result.mode_key, &instance, context)?;
+        result.structure = self.export_mode_structure(&result.mode_key, &instance, artifacts)?;
         // A subsystem is launched through its entry launch file; it has no unit launchers.
-        if context.subsystem.is_none() {
+        if artifacts.kind != KIND_SUBSYSTEM {
             let (data, metadata) = extract_system_structure_data(&result.structure)?;
             result.launch_units = launcher_compute_units(&data, &metadata);
         }
@@ -533,17 +722,17 @@ impl DeploymentBuilder {
     }
 
     /// Launch-time location of a mode's domain bridge configurations: in the installed deployment package.
-    fn domain_bridge_config_dir(context: &BuildContext, mode_key: &str) -> String {
-        match context
+    fn domain_bridge_config_dir(artifacts: &BuildArtifacts, mode_key: &str) -> String {
+        match artifacts
             .deployment_package_name
             .as_deref()
             .filter(|name| !name.is_empty())
         {
             Some(package_name) => format!(
                 "$(find-pkg-share {package_name})/{}/{mode_key}",
-                context.layout.domain_bridge_dir_in_package()
+                artifacts.layout.domain_bridge_dir_in_package()
             ),
-            None => ospath::join2(&ospath::realpath(&context.layout.domain_bridge_dir()), mode_key),
+            None => ospath::join2(&ospath::realpath(&artifacts.layout.domain_bridge_dir()), mode_key),
         }
     }
 
@@ -552,23 +741,19 @@ impl DeploymentBuilder {
         &self,
         mode_key: &str,
         deploy_instance: &DeploymentInstance,
-        context: &BuildContext,
+        artifacts: &BuildArtifacts,
     ) -> Result<Value> {
-        let structure_payload = collect_system_structure(deploy_instance, context.name(), mode_key)?;
-        let structure_path = export_path(&context.layout.system_structure_dir(), &[&format!("{mode_key}.json")])?;
-        save_system_structure(&structure_path, &structure_payload, context.workspace_root.as_deref())?;
+        let structure_payload = collect_system_structure(deploy_instance, artifacts.name(), mode_key)?;
+        let structure_path = export_path(&artifacts.layout.system_structure_dir(), &[&format!("{mode_key}.json")])?;
+        save_system_structure(&structure_path, &structure_payload, artifacts.workspace_root.as_deref())?;
         Ok(structure_payload)
     }
 
     /// Build every mode of the system; a mode that fails ends the build with the mode named in the error.
-    pub fn build_modes(
-        &mut self,
-        system_config: &SystemConfig,
-        context: &mut BuildContext,
-    ) -> Result<Vec<ModeBuildResult>> {
+    pub fn build_modes(&mut self, system_config: &SystemConfig, artifacts: &mut BuildArtifacts) -> Result<()> {
         let (mode_names, default_mode) = select_modes(system_config)?;
         let default_mode = default_mode.py_str();
-        context.default_mode = default_mode.clone();
+        artifacts.default_mode = default_mode.clone();
         if system_config.modes.truthy() {
             let listed: Vec<String> = mode_names.iter().map(Value::py_repr).collect();
             LOGGER.info(format!(
@@ -580,7 +765,6 @@ impl DeploymentBuilder {
             LOGGER.info("Building deployment with single 'default' mode");
         }
 
-        let mut results = Vec::new();
         for mode_name in &mode_names {
             let mode_key = if mode_name.truthy() {
                 mode_name.py_str()
@@ -592,15 +776,19 @@ impl DeploymentBuilder {
                 ..ModeBuildResult::default()
             };
             let outcome = self
-                .build_mode(mode_name, system_config, context, &mut result)
-                .and_then(|()| self.collect_mode_result(&mut result, context));
-            context
+                .build_mode(mode_name, system_config, artifacts, &mut result)
+                .and_then(|()| self.collect_mode_result(&result, artifacts));
+            let snapshots: Map = result
+                .snapshots
+                .iter()
+                .map(|(step, payload)| (Value::from(step.as_str()), payload.clone()))
+                .collect();
+            artifacts
                 .system_structure_snapshots
-                .insert(mode_key.clone(), result.snapshots.clone());
+                .insert(mode_key.clone(), Value::Map(snapshots));
             match outcome {
                 Ok(()) => {
                     LOGGER.info(format!("Successfully built deployment instance for mode: {mode_key}"));
-                    results.push(result);
                 }
                 Err(error) => {
                     let default_note = if mode_key == default_mode { " (default)" } else { "" };
@@ -614,15 +802,26 @@ impl DeploymentBuilder {
                 }
             }
         }
-        Ok(results)
+        let mut default_first: Vec<&String> = self.mode_configs.keys().collect();
+        default_first.sort_by_key(|mode_key| **mode_key != default_mode);
+        artifacts.compute_units = deployment_compute_unit_records(
+            default_first
+                .into_iter()
+                .filter_map(|mode_key| self.mode_configs.get(mode_key))
+                .filter_map(|config| config.as_system()),
+        );
+        Ok(())
     }
 
-    /// Add the outcome of one built mode to the diagnostics reported over every mode.
-    fn collect_mode_result(&mut self, result: &mut ModeBuildResult, context: &mut BuildContext) -> Result<()> {
-        let Some(instance) = result.instance.as_ref() else {
-            return Ok(());
+    /// Add the outcome of one built mode to the artifacts and to the diagnostics reported over every mode.
+    fn collect_mode_result(&mut self, result: &ModeBuildResult, artifacts: &mut BuildArtifacts) -> Result<()> {
+        let (Some(instance), Some(system_config)) = (result.instance.as_ref(), result.system_config.as_ref()) else {
+            return Err(Error::unexpected("the mode is not built"));
         };
         let mode_key = &result.mode_key;
+        self.mode_configs.insert(mode_key.clone(), Rc::clone(system_config));
+        self.structures
+            .insert(mode_key.clone(), fields::item(&result.structure, "data")?.clone());
         let issues = instance.domain_bridges().issues;
         if !issues.is_empty() {
             self.domain_bridge_issues.insert(mode_key.clone(), issues);
@@ -643,17 +842,155 @@ impl DeploymentBuilder {
             let known = self.parameter_set_entries.entry(entry).or_insert(false);
             *known = *known || matched;
         }
-        if let Some(Value::Map(subsystem)) = context.subsystem.as_mut() {
+        if let Some(subsystem) = artifacts.subsystem.as_mut() {
+            let containers = external_containers(instance)?;
             if subsystem.get("external_containers").is_none() {
-                subsystem.insert("external_containers", Value::List(external_containers(instance)?));
+                subsystem.insert("external_containers", Value::List(containers));
             }
+        } else {
+            self.derive_component_subsystems(mode_key, system_config, instance, artifacts, &result.launch_units)?;
         }
+        artifacts.mode_keys.push(mode_key.clone());
+        artifacts.read_files.insert(mode_key.clone(), result.read_files.clone());
+        artifacts
+            .launch_units
+            .insert(mode_key.clone(), result.launch_units.clone());
+        artifacts.debug_levels.insert(mode_key.clone(), instance.debug_level());
         Ok(())
     }
 
+    /// Record each component of a built mode as a subsystem, with the subsystem file that declares it.
+    fn derive_component_subsystems(
+        &self,
+        mode_key: &str,
+        mode_system_config: &Config,
+        deploy_instance: &DeploymentInstance,
+        artifacts: &mut BuildArtifacts,
+        launch_units: &[String],
+    ) -> Result<()> {
+        let Some(mode_system_config) = mode_system_config.as_system() else {
+            return Err(Error::unexpected("the mode is built from no system"));
+        };
+        let structure = self
+            .structures
+            .get(mode_key)
+            .ok_or_else(|| Error::unexpected_class("KeyError", pyfmt::str_repr(mode_key)))?;
+        let launcher_dir = format!("{}/{mode_key}", artifacts.layout.launcher_dir_in_package());
+        let mut records = component_subsystem_records(
+            structure,
+            mode_system_config,
+            &deploy_argument_names(artifacts),
+            &launcher_dir,
+            Some(launch_units),
+        )?;
+        let files = component_subsystem_files(
+            deploy_instance,
+            mode_system_config,
+            &records,
+            self.registry()?,
+            &self.package_paths,
+            mode_key,
+        )?;
+        let subsystem_dir = artifacts.layout.subsystem_dir_in_package();
+        for name in files.keys() {
+            if let Some(Value::Map(record)) = records.get_mut(name) {
+                record.insert(
+                    "subsystem_file",
+                    format!("{subsystem_dir}/{mode_key}/{name}{SUBSYSTEM_SUFFIX}"),
+                );
+            }
+        }
+        artifacts.component_subsystems.insert(mode_key.to_string(), records);
+        artifacts.component_subsystem_files.insert(mode_key.to_string(), files);
+        Ok(())
+    }
+
+    /// Strict gate on duplicated names, raised once every mode has been built and reported.
+    fn check_used_duplicates(&self) -> Result<()> {
+        let registry = self.registry()?;
+        let duplicates = registry.used_duplicates();
+        if duplicates.is_empty() || !registry.strict {
+            return Ok(());
+        }
+        Err(Error::validation(format!(
+            "{} duplicated entity name(s) are used by this deployment; '->' marks the definition in use:\n{}",
+            duplicates.len(),
+            format_duplicate_report(&duplicates)
+        )))
+    }
+
+    /// Strict gate on cross-domain connections no bridge carries and bridges joining a domain without nodes.
+    fn check_domain_bridge_issues(&self) -> Result<()> {
+        if self.domain_bridge_issues.is_empty() || !self.registry()?.strict {
+            return Ok(());
+        }
+        let lines: Vec<String> = self
+            .domain_bridge_issues
+            .iter()
+            .flat_map(|(mode_key, issues)| issues.iter().map(move |issue| format!("  [{mode_key}] {issue}")))
+            .collect();
+        Err(Error::validation(format!(
+            "{} domain bridge defect(s):\n{}",
+            lines.len(),
+            lines.join("\n")
+        )))
+    }
+
+    /// Strict gate on `$(var ...)` references that name no variable, system argument or deployment argument.
+    fn check_undefined_variables(&self, artifacts: &BuildArtifacts) -> Result<()> {
+        if self.undefined_variables.is_empty() || !self.registry()?.strict {
+            return Ok(());
+        }
+        // Deployment arguments reach the launchers as launch arguments, as system arguments do.
+        let launch_arguments = deploy_argument_names(artifacts);
+        let mut lines: Vec<String> = Vec::new();
+        for (mode_key, undefined) in &self.undefined_variables {
+            for (name, locations) in undefined {
+                if launch_arguments.contains(name) {
+                    continue;
+                }
+                lines.push(format!("  [{mode_key}] $(var {name})"));
+                lines.extend(
+                    locations
+                        .iter()
+                        .map(|location| pyfmt::strip(location))
+                        .filter(|location| !location.is_empty())
+                        .map(|location| format!("      {location}")),
+                );
+            }
+        }
+        if lines.is_empty() {
+            return Ok(());
+        }
+        Err(Error::validation(format!(
+            "Undefined $(var ...) references; declare each name as a system variable or argument:\n{}",
+            lines.join("\n")
+        )))
+    }
+
+    /// Announce the deprecation of every `$(command ...)` value on stderr, which the build shows at any print
+    /// level.
+    fn report_command_substitutions(&self) {
+        if self.command_uses.is_empty() {
+            return;
+        }
+        let mut lines = vec![
+            "[autoware_system_designer] WARNING: $(command ...) is deprecated and will be removed. It runs a \
+             process at launch, so the design does not hold the value; generate it at build time:"
+                .to_string(),
+        ];
+        for (location, value) in &self.command_uses {
+            lines.push(format!("  {value}"));
+            if location != value {
+                lines.push(format!("      {location}"));
+            }
+        }
+        log::print_err(lines.join("\n"));
+    }
+
     /// Warn on deployment arguments the system does not declare.
-    pub fn check_deploy_arguments(context: &BuildContext) -> Result<()> {
-        for deploy_item in &context.deploy_variants {
+    pub fn check_deploy_arguments(artifacts: &BuildArtifacts) -> Result<()> {
+        for deploy_item in &artifacts.deploy_variants {
             let arguments = match fields::get(deploy_item, "arguments")? {
                 Some(arguments) => fields::iterate(arguments)?,
                 None => Vec::new(),
@@ -669,7 +1006,7 @@ impl DeploymentBuilder {
                         format!("unhashable type: '{}'", name.py_type_name()),
                     ));
                 }
-                if !context
+                if !artifacts
                     .argument_names
                     .iter()
                     .any(|declared| name.as_str() == Some(declared))
@@ -678,11 +1015,73 @@ impl DeploymentBuilder {
                         "Deployment '{}' sets argument '{}', which system {} does not declare",
                         fields::get_or_null(deploy_item, "name")?.py_str(),
                         name.py_str(),
-                        context.name()
+                        artifacts.name()
                     ));
                 }
             }
         }
         Ok(())
     }
+
+    /// Record per-package build resolution for the build-script generator.
+    fn collect_package_resolution(&self, artifacts: &mut BuildArtifacts) -> Result<()> {
+        let mut package_resolution_by_name: IndexMap<String, Option<String>> = IndexMap::new();
+        let mut packages_without_provider: BTreeSet<String> = BTreeSet::new();
+        for entity in self.registry()?.iter_used_configs() {
+            let Some(entity) = entity.as_node().filter(|node| !node.design_only()) else {
+                continue;
+            };
+            let Some(pkg_name) = entity.package_name.as_deref().filter(|name| !name.is_empty()) else {
+                continue;
+            };
+            if !entity
+                .package_provider
+                .as_deref()
+                .is_some_and(|provider| !provider.is_empty())
+            {
+                packages_without_provider.insert(pkg_name.to_string());
+                continue;
+            }
+            let Some(resolution) = entity.package_resolution.as_deref() else {
+                package_resolution_by_name.entry(pkg_name.to_string()).or_insert(None);
+                continue;
+            };
+            let existing = package_resolution_by_name
+                .get(pkg_name)
+                .and_then(|existing| existing.as_deref());
+            if existing != Some("source") {
+                package_resolution_by_name.insert(pkg_name.to_string(), Some(resolution.to_string()));
+            }
+        }
+        artifacts.package_resolution_by_name = package_resolution_by_name;
+        artifacts.packages_without_provider = packages_without_provider.into_iter().collect();
+        Ok(())
+    }
+}
+
+/// Paths below `root` whose name ends with `suffix`, as `Path(root).rglob("*<suffix>")` finds them: every
+/// directory is searched but the ones behind a symbolic link.
+fn rglob_suffix(root: &str, suffix: &str, found: &mut Vec<String>) {
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let path = ospath::join2(root, &name);
+        if name.ends_with(suffix) {
+            found.push(ospath::pathlib_str(&path));
+        }
+        if entry.file_type().is_ok_and(|file_type| file_type.is_dir()) {
+            rglob_suffix(&path, suffix, found);
+        }
+    }
+}
+
+/// Run the build stage and return the artifacts every generator consumes.
+pub fn build_deployment(deploy_config: DeploymentConfig) -> std::result::Result<BuildArtifacts, BuildFailure> {
+    let mut builder = DeploymentBuilder::new(deploy_config);
+    builder.build().map_err(|error| BuildFailure {
+        error,
+        config_registry: builder.config_registry.clone(),
+    })
 }

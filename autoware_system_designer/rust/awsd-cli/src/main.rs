@@ -17,14 +17,17 @@
 mod argparse;
 mod args;
 mod collect;
+mod deployment_process;
 mod generate_node_launcher;
 mod generate_param_files;
 mod generate_robot_description;
+mod generate_subsystem;
 mod linter;
 mod parameter_process;
 mod pyjson;
 mod python;
 mod run_workspace_linter;
+mod selection;
 mod system_designer_runner;
 
 use std::process::ExitCode;
@@ -41,6 +44,16 @@ const COMMANDS: &[Command] = &[
         name: "collect",
         about: "Collect the design manifests of the workspace a package is built in",
         run: collect::run,
+    },
+    Command {
+        name: "deploy",
+        about: "Build a deployments table, a system or a subsystem into its export tree",
+        run: deployment_process::run,
+    },
+    Command {
+        name: "subsystem",
+        about: "Write the launch file and the parameter files of a subsystem into its package",
+        run: generate_subsystem::run,
     },
     Command {
         name: "parameter",
@@ -61,6 +74,11 @@ const COMMANDS: &[Command] = &[
         name: "robot-description",
         about: "Expand a xacro file into a robot_state_publisher parameter file",
         run: generate_robot_description::run,
+    },
+    Command {
+        name: "selection",
+        about: "Report what the observer nodes of a built system subscribe, and why",
+        run: selection::run,
     },
     Command {
         name: "lint",

@@ -28,6 +28,7 @@ version = "0.7.0"
 dependencies = [
  "awsd-base",
  "awsd-export",
+ "awsd-generate",
  "awsd-model",
  "awsd-schema",
  "indexmap",

@@ -68,11 +68,10 @@ class Builder:
 
 
 def _run(command: list, log: Path, strict: bool) -> tuple[int, float]:
+    """Run a step; its stdout goes to <log>.out and its stderr to <log>.err."""
     start = time.monotonic()
-    with open(log, "wb") as log_file:
-        process = subprocess.run(
-            [str(c) for c in command], stdout=log_file, stderr=subprocess.STDOUT, env=_python_env(strict)
-        )
+    with open(f"{log}.out", "wb") as out_file, open(f"{log}.err", "wb") as err_file:
+        process = subprocess.run([str(c) for c in command], stdout=out_file, stderr=err_file, env=_python_env(strict))
     return process.returncode, time.monotonic() - start
 
 
@@ -95,6 +94,8 @@ def _differences(left: Path, right: Path, prefix: str = "") -> list:
     for name in sorted(comparison.common_files):
         if not filecmp.cmp(left / name, right / name, shallow=False):
             found.append(f"differs:     {prefix}{name}")
+        elif (left / name).stat().st_mode != (right / name).stat().st_mode:
+            found.append(f"file mode:   {prefix}{name}")
     for name in sorted(comparison.common_dirs):
         found += _differences(left / name, right / name, f"{prefix}{name}/")
     return found
@@ -119,7 +120,7 @@ class Comparison:
         for builder in self.builders:
             if output.exists():
                 shutil.rmtree(output)
-            log = self.keep / builder.name / f"{label}.log"
+            log = self.keep / builder.name / label
             log.parent.mkdir(parents=True, exist_ok=True)
             code, seconds = _run(command_of(builder), log, strict)
             codes[builder.name] = code
@@ -127,14 +128,18 @@ class Comparison:
             _move(output, kept)
             print(f"[{label}] {builder.name}: exit {code}, {seconds:.2f} s, {_count_files(kept)} files")
             if (code != 0) != expect_failure and builder.name == "python":
-                print(f"[{label}] python builder: unexpected exit code, see {log}")
+                print(f"[{label}] python builder: unexpected exit code, see {log}.err")
                 self.failed = True
         if len(self.builders) < 2:
             return
-        if (codes["python"] == 0) != (codes["awsd"] == 0):
+        if codes["python"] != codes["awsd"]:
             print(f"[{label}] exit codes differ: {codes}")
             self.failed = True
         found = _differences(self.keep / "python" / label, self.keep / "awsd" / label)
+        for stream in ("out", "err"):
+            logs = [self.keep / name / f"{label}.{stream}" for name in ("python", "awsd")]
+            if not filecmp.cmp(*logs, shallow=False):
+                found.append(f"std{stream} differs: {logs[0]} {logs[1]}")
         if found:
             self.failed = True
             print(f"[{label}] {len(found)} difference(s):")

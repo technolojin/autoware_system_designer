@@ -18,7 +18,8 @@
 //! `all`, `any` and `not`; every other key is an atom on one published topic. The table holds one record per
 //! publisher; it knows nothing of the instance tree that built it.
 
-use std::collections::BTreeSet;
+use std::cell::RefCell;
+use std::collections::{BTreeSet, HashMap};
 use std::fmt;
 use std::rc::Rc;
 use std::sync::OnceLock;
@@ -577,21 +578,40 @@ impl Glob {
 
     /// Whether the glob matches the whole of `text`.
     pub fn fullmatch(&self, text: &str) -> bool {
+        // The characters a glob starts and ends with start and end every text it matches.
+        let literal = |part: &GlobPart| match part {
+            GlobPart::Literal(c) => Some(*c),
+            _ => None,
+        };
+        let (mut first, mut last) = (text.chars(), text.chars().rev());
+        if self.parts.iter().map_while(literal).any(|c| first.next() != Some(c))
+            || self
+                .parts
+                .iter()
+                .rev()
+                .map_while(literal)
+                .any(|c| last.next() != Some(c))
+        {
+            return false;
+        }
         let text: Vec<char> = text.chars().collect();
         let end = text.len();
         let in_level = |index: usize| !self.separator.contains(&text[index]);
         // `tail[i]`: the parts after the current one match the text from its character `i` to its end.
         let mut tail = vec![false; end + 1];
         tail[end] = true;
+        // `matched[i]`: the same from the current part on; every part writes the whole of it.
+        let mut matched = vec![false; end + 1];
         for part in self.parts.iter().rev() {
-            let mut matched = vec![false; end + 1];
             match part {
                 GlobPart::Literal(c) => {
+                    matched[end] = false;
                     for index in 0..end {
                         matched[index] = text[index] == *c && tail[index + 1];
                     }
                 }
                 GlobPart::One => {
+                    matched[end] = false;
                     for index in 0..end {
                         matched[index] = in_level(index) && tail[index + 1];
                     }
@@ -620,7 +640,7 @@ impl Glob {
                     }
                 }
             }
-            tail = matched;
+            std::mem::swap(&mut tail, &mut matched);
         }
         tail[0]
     }
@@ -628,7 +648,20 @@ impl Glob {
 
 /// Whether a glob matches the whole of `text`, with `separator` between the levels.
 pub fn glob_match(pattern: &str, text: &str, separator: &str) -> bool {
-    compile_glob(pattern, separator).fullmatch(text)
+    thread_local! {
+        /// The globs compiled so far, by pattern and separator.
+        static COMPILED: RefCell<HashMap<(String, String), Rc<Glob>>> = RefCell::new(HashMap::new());
+    }
+    let glob = COMPILED.with(|compiled| {
+        let mut compiled = compiled.borrow_mut();
+        let key = (pattern.to_string(), separator.to_string());
+        Rc::clone(
+            compiled
+                .entry(key)
+                .or_insert_with(|| Rc::new(compile_glob(pattern, separator))),
+        )
+    });
+    glob.fullmatch(text)
 }
 
 fn inside(path: &str, namespace: &str) -> bool {

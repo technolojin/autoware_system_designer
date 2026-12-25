@@ -77,10 +77,13 @@ impl DeploymentConfig {
     pub fn from_env() -> Result<DeploymentConfig> {
         let layer_limit = env_or("AUTOWARE_SYSTEM_DESIGNER_LAYER_LIMIT", "50");
         let layer_limit = pyfmt::parse_int(&layer_limit).ok_or_else(|| {
-            Error::unexpected(format!(
-                "invalid literal for int() with base 10: {}",
-                pyfmt::str_repr(&layer_limit)
-            ))
+            Error::unexpected_class(
+                "ValueError",
+                format!(
+                    "invalid literal for int() with base 10: {}",
+                    pyfmt::str_repr(&layer_limit)
+                ),
+            )
         })?;
         Ok(DeploymentConfig {
             layer_limit,
