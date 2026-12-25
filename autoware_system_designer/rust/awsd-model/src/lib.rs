@@ -13,3 +13,5 @@
 // limitations under the License.
 
 //! Autoware System Designer builder: the design entity model and what reads design files into it.
+
+pub mod model;
