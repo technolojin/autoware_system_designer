@@ -13,3 +13,20 @@
 // limitations under the License.
 
 //! Autoware System Designer builder: schema checks of design files.
+//!
+//! A design file is checked against the JSON Schema of the format version it declares and against the semantic
+//! rules of its entity type; both report [`SchemaIssue`]s.
+
+pub mod format_version;
+pub mod issue;
+pub mod json_schema_loader;
+pub mod jsonschema;
+pub mod system_checks;
+pub mod yaml_schema;
+
+pub use format_version::{
+    check_format_version, get_supported_format_version, parse_format_version, parse_format_version_str,
+    SemanticVersion, VersionCheckResult, DESIGN_FORMAT_VERSION,
+};
+pub use issue::SchemaIssue;
+pub use yaml_schema::{get_semantic_checks, validate_against_schema, SemanticCheck};
