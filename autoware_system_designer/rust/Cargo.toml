@@ -1,0 +1,30 @@
+[workspace]
+resolver = "2"
+members = ["awsd-base", "awsd-schema", "awsd-model", "awsd-export", "awsd-build", "awsd-generate", "awsd-cli"]
+
+[workspace.package]
+version = "0.7.0"
+edition = "2021"
+# Version of the cargo that Ubuntu 24.04 packages; Cargo.lock holds crate versions that build with it.
+rust-version = "1.75"
+license = "Apache-2.0"
+authors = ["Taekjin Lee <taekjin.lee@tier4.jp>"]
+repository = "https://github.com/autowarefoundation/autoware_system_designer"
+
+[workspace.dependencies]
+awsd-base = { path = "awsd-base" }
+awsd-schema = { path = "awsd-schema" }
+awsd-model = { path = "awsd-model" }
+awsd-export = { path = "awsd-export" }
+awsd-build = { path = "awsd-build" }
+awsd-generate = { path = "awsd-generate" }
+indexmap = "2"
+minijinja = "2"
+regex = "1"
+roxmltree = "0.20"
+serde_json = { version = "1", features = ["preserve_order"] }
+sha2 = "0.10"
+
+[profile.release]
+opt-level = 3
+debug = false

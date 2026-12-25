@@ -1,0 +1,16 @@
+[package]
+name = "awsd-export"
+description = "Autoware System Designer builder: what a build exports and how it is read back"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+awsd-base.workspace = true
+awsd-schema.workspace = true
+awsd-model.workspace = true
+indexmap.workspace = true
+regex.workspace = true

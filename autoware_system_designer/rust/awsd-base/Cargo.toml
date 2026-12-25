@@ -1,0 +1,16 @@
+[package]
+name = "awsd-base"
+description = "Autoware System Designer builder: base"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+indexmap.workspace = true
+regex.workspace = true
+roxmltree.workspace = true
+serde_json.workspace = true
+sha2.workspace = true

@@ -1,0 +1,18 @@
+[package]
+name = "awsd-generate"
+description = "Autoware System Designer builder: launch files and other files generated from a build"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+awsd-base.workspace = true
+awsd-schema.workspace = true
+awsd-model.workspace = true
+awsd-export.workspace = true
+indexmap.workspace = true
+minijinja.workspace = true
+regex.workspace = true

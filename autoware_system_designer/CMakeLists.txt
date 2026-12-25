@@ -10,6 +10,24 @@ find_package(Python3 REQUIRED COMPONENTS Interpreter)
 # Install Python package
 ament_python_install_package(${PROJECT_NAME})
 
+# awsd, the builder: built by cargo for the machine the build runs on, with the crate versions Cargo.lock holds.
+# cargo decides what is out of date, so the target runs on every build.
+find_program(CARGO_EXECUTABLE cargo REQUIRED)
+set(AWSD_CARGO_TARGET_DIR "${CMAKE_CURRENT_BINARY_DIR}/cargo")
+add_custom_target(awsd ALL
+  COMMAND ${CMAKE_COMMAND} -E env CARGO_TARGET_DIR=${AWSD_CARGO_TARGET_DIR}
+    ${CARGO_EXECUTABLE} build --release --locked
+      --manifest-path ${CMAKE_CURRENT_SOURCE_DIR}/rust/Cargo.toml
+      --package awsd-cli
+  BYPRODUCTS "${AWSD_CARGO_TARGET_DIR}/release/awsd"
+  COMMENT "Building awsd with cargo"
+  VERBATIM
+)
+install(
+  PROGRAMS "${AWSD_CARGO_TARGET_DIR}/release/awsd"
+  DESTINATION lib/${PROJECT_NAME}
+)
+
 # Install scripts to share directory
 install(
   DIRECTORY script/

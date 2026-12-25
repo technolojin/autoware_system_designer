@@ -1,0 +1,22 @@
+[package]
+name = "awsd-cli"
+description = "Autoware System Designer builder: command line"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "awsd"
+path = "src/main.rs"
+
+[dependencies]
+awsd-base.workspace = true
+awsd-schema.workspace = true
+awsd-model.workspace = true
+awsd-export.workspace = true
+awsd-build.workspace = true
+awsd-generate.workspace = true
+indexmap.workspace = true

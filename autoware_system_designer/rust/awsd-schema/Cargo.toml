@@ -1,0 +1,13 @@
+[package]
+name = "awsd-schema"
+description = "Autoware System Designer builder: schema checks of design files"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+awsd-base.workspace = true
+regex.workspace = true

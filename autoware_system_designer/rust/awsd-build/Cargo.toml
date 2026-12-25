@@ -1,0 +1,18 @@
+[package]
+name = "awsd-build"
+description = "Autoware System Designer builder: instances, links and parameters of a deployment"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+awsd-base.workspace = true
+awsd-schema.workspace = true
+awsd-model.workspace = true
+awsd-export.workspace = true
+indexmap.workspace = true
+regex.workspace = true
+sha2.workspace = true
