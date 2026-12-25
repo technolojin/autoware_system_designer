@@ -39,19 +39,12 @@
   // Chains an inspector card lists before it sums up the rest.
   const CARD_CHAINS = 6;
 
-  // The chains of a mode, cut once from its structure; null for a mode whose
+  // The chains of a mode, cut from its structure; null for a mode whose
   // structure did not load.
   function chainModels(config) {
-    const cut = new Map(); // mode → { root, model }
     return async function chainsOf(mode) {
       const root = await SD.NamespaceTree.loadStructure(config.dataBase, mode);
-      if (!root) return null;
-      if (cut.get(mode)?.root !== root) {
-        const graph = new window.EventGraph();
-        graph.build(root);
-        cut.set(mode, { root, model: new window.ChainModel(graph) });
-      }
-      return cut.get(mode).model;
+      return root ? window.ChainModel.of(root) : null;
     };
   }
 

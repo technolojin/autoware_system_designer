@@ -653,3 +653,139 @@ test("a topic is on agnocast, or bridged when an endpoint seen is not", () => {
     ],
   );
 });
+
+test("a chain takes the worst status of the topics it runs over", () => {
+  const { ChainModel } = require(
+    path.join(JS_DIR, "diagrams", "chain_model.js"),
+  );
+  const { build } = require("./support/event_graph_builder.js");
+  // A lidar paces a filter at 10 Hz; an imu ticks on its own; nothing
+  // triggers the loader the filter reads its map from.
+  const model = new ChainModel(
+    build({
+      nodes: [
+        {
+          name: "lidar",
+          outputs: ["points"],
+          processes: [
+            { name: "scan", type: "periodic", frequency: 10, to: ["points"] },
+          ],
+        },
+        {
+          name: "imu",
+          outputs: ["imu"],
+          processes: [
+            { name: "tick", type: "periodic", frequency: 100, to: ["imu"] },
+          ],
+        },
+        {
+          name: "loader",
+          outputs: ["map"],
+          processes: [{ name: "load", to: ["map"] }],
+        },
+        {
+          name: "filter",
+          inputs: ["points", "map"],
+          outputs: ["objects"],
+          processes: [
+            {
+              name: "run",
+              type: "and",
+              on: ["points", "map"],
+              to: ["objects"],
+            },
+          ],
+        },
+      ],
+      links: [
+        ["lidar", "points", "filter", "points"],
+        ["loader", "map", "filter", "map"],
+      ],
+    }),
+  );
+  const lidar = model.get("/comp/lidar:scan");
+  assert.deepEqual(model.topicsOf(lidar), [
+    "/filter_objects",
+    "/filter_points",
+    "/lidar_points",
+  ]);
+
+  const row = (topic, status, hz = null) => ({ topic, status, hz });
+  const rows = [
+    row("/lidar_points", "ok", 10),
+    row("/filter_points", "slow", 6),
+    row("/filter_objects", "silent"),
+    row("/imu_imu", "ok", 100),
+    row("/elsewhere", "error"),
+  ];
+  const chains = launch.chainRows(model, rows);
+  const byKey = new Map(chains.map((chain) => [chain.key, chain]));
+  // A piece none of whose topics is listed has no row: the loader's fragment.
+  assert.deepEqual([...byKey.keys()].sort(), [
+    "/comp/imu:tick",
+    "/comp/lidar:scan",
+  ]);
+  const scan = byKey.get("/comp/lidar:scan");
+  assert.equal(scan.status, "silent");
+  assert.deepEqual(
+    scan.topics.map((topic) => topic.topic),
+    ["/filter_objects", "/filter_points", "/lidar_points"],
+  );
+  assert.deepEqual(
+    scan.problems.map((topic) => topic.status),
+    ["silent", "slow"],
+  );
+  assert.deepEqual(
+    [scan.kind, scan.component, scan.declaredHz, scan.nodes],
+    ["chain", "lidar", 10, 2],
+  );
+  assert.equal(byKey.get("/comp/imu:tick").status, "ok");
+  assert.deepEqual(byKey.get("/comp/imu:tick").problems, []);
+
+  // Problems first, then by a column; the rows sit under their components.
+  assert.deepEqual(
+    [...chains].sort(launch.compareChains()).map((chain) => chain.key),
+    ["/comp/lidar:scan", "/comp/imu:tick"],
+  );
+  assert.deepEqual(
+    [...chains]
+      .sort(launch.compareChains("declared", -1))
+      .map((chain) => chain.key),
+    ["/comp/imu:tick", "/comp/lidar:scan"],
+  );
+  assert.deepEqual(launch.chainGroup(scan), ["lidar"]);
+  assert.deepEqual(launch.chainRows(null, rows), []);
+});
+
+test("the chains of a structure are cut once", () => {
+  const { ChainModel } = require(
+    path.join(JS_DIR, "diagrams", "chain_model.js"),
+  );
+  const root = {
+    unique_id: "root",
+    children: [
+      {
+        unique_id: "n",
+        name: "n",
+        path: "/n",
+        entity_type: "node",
+        events: [
+          {
+            unique_id: "n.tick",
+            name: "tick",
+            type: "periodic",
+            frequency_hz: 5,
+            trigger_ids: [],
+            action_ids: [],
+          },
+        ],
+      },
+    ],
+  };
+  const model = ChainModel.of(root);
+  assert.equal(ChainModel.of(root), model);
+  assert.deepEqual(
+    model.chains.map((chain) => chain.key),
+    ["/n:tick"],
+  );
+});

@@ -37,8 +37,28 @@
     return `/${first.slice(0, depth).join("/")}`;
   }
 
+  // The event graph class, beside this file under node and on the page.
+  const graphClass = () =>
+    typeof module !== "undefined" && module.exports
+      ? require("./event_graph.js").EventGraph
+      : window.EventGraph;
+
+  // Structure root → its model, cut once.
+  const cutOf = new WeakMap();
+
   class ChainModel {
     static FINDINGS = FINDINGS;
+
+    // The chains of the structure under `root`, cut once per structure and
+    // shared by the views that read them.
+    static of(root) {
+      if (!cutOf.has(root)) {
+        const graph = new (graphClass())();
+        graph.build(root);
+        cutOf.set(root, new ChainModel(graph));
+      }
+      return cutOf.get(root);
+    }
 
     // The title of the chain of `sourceIds`: its source's path and event, or
     // for peer sources the paths folded into one, the segments they differ in
@@ -329,6 +349,16 @@
         if (port?.unique_id) ports.add(String(port.unique_id));
       });
       return { boxes: new Set(piece.ownerIds), ports };
+    }
+
+    // The topics a piece runs over, those of its port events, sorted.
+    topicsOf(piece) {
+      const topics = new Set();
+      piece.eventIds.forEach((id) => {
+        const topic = this.graph.events.get(id)?.port?.topic;
+        if (topic) topics.add(topic);
+      });
+      return [...topics].sort();
     }
 
     // The pieces through the entity `id`: those with an event of it or, for

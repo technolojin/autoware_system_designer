@@ -1,7 +1,7 @@
 // Launch: model of the Topics view. The design topics of a mode with their
 // declared rates, the rates the runtimes observe, the status and grouping of
-// the topic and node rows, the ends of a topic, and the density of a past
-// run's samples.
+// the topic, node and chain rows, the ends of a topic, and the density of a
+// past run's samples.
 (function () {
   const SD = window.SD;
   const launch = (SD.activities.launch ||= {});
@@ -77,6 +77,7 @@
   const LISTS = [
     ["node", "Nodes"],
     ["topic", "Topics"],
+    ["chain", "Chains"],
     ["table", "Table"],
   ];
 
@@ -101,6 +102,17 @@
     outs: (row) => row.outputs.length,
     unit: (row) => row.unit || null,
   };
+
+  const CHAIN_SORT_KEYS = {
+    status: (row) => (row.status ? STATUS_ORDER.indexOf(row.status) : null),
+    chain: (row) => row.title,
+    declared: (row) => row.declaredHz,
+    topics: (row) => row.topics.length,
+    problems: (row) => row.problems.length,
+    nodes: (row) => row.nodes,
+  };
+  // Run-state tokens of the statuses that tell of a problem.
+  const PROBLEM_TOKENS = new Set(["failed", "warning"]);
 
   // Topic of a port, or null for a port connected to no topic.
   function portTopic(port) {
@@ -489,6 +501,57 @@
     return root;
   }
 
+  // Chain row order by a column.
+  function compareChains(key = "status", dir = 1) {
+    return compareBy(
+      CHAIN_SORT_KEYS[key] || CHAIN_SORT_KEYS.status,
+      dir,
+      (r) => r.title,
+    );
+  }
+
+  // The component a chain row groups under.
+  const chainGroup = (row) => (row.component ? [row.component] : []);
+
+  // Chain rows: one per piece of `model`, the chains and unclocked fragments
+  // of the design (see chain_model.js), that runs over a topic of `rows`:
+  // { key, kind, title, component, rates, declaredHz, nodes, topics,
+  // problems, status }. `topics` are the rows of the topics the piece runs
+  // over, problems first, `problems` those among them that are silent, in
+  // error, slow or fast, and the status is the worst of the topics. `rates`
+  // are the rates of the piece's clocks and `declaredHz` the lowest of them,
+  // null for a fragment and for a chain that runs once.
+  function chainRows(model, rows) {
+    if (!model) return [];
+    const byTopic = new Map(rows.map((row) => [row.topic, row]));
+    const order = compareRows();
+    const chains = [];
+    [...model.chains, ...model.fragments].forEach((piece) => {
+      const topics = model
+        .topicsOf(piece)
+        .map((topic) => byTopic.get(topic))
+        .filter(Boolean)
+        .sort(order);
+      if (!topics.length) return;
+      const paced = piece.rates.filter((rate) => rate > 0);
+      chains.push({
+        key: piece.key,
+        kind: piece.kind,
+        title: piece.title,
+        component: piece.component,
+        rates: piece.rates,
+        declaredHz: paced.length ? Math.min(...paced) : null,
+        nodes: piece.ownerIds.size,
+        topics,
+        problems: topics.filter((row) =>
+          PROBLEM_TOKENS.has(STATUS[row.status]?.[2]),
+        ),
+        status: topics[0].status,
+      });
+    });
+    return chains;
+  }
+
   // The status first in STATUS_ORDER among the interfaces with a topic, or null.
   function worstStatus(interfaces) {
     const found = interfaces
@@ -729,6 +792,10 @@
     LISTS,
     SORT_KEYS,
     NODE_SORT_KEYS,
+    CHAIN_SORT_KEYS,
+    chainRows,
+    chainGroup,
+    compareChains,
     designTopics,
     observedTopics,
     mean,

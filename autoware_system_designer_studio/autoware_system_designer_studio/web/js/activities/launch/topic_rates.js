@@ -4,14 +4,20 @@
 // running the mode (publish and take rates, callback and communication times,
 // while the Sizes & ages switch is on, mean message sizes, bandwidth and stamp
 // ages).
-// The list is one of three: the nodes in their namespace tree, the topics in
-// the topic namespace tree with the services in a group of their own, or the
-// flat topic table; each sorts by a column
-// within its groups and filters by status. Above the node and topic lists a
-// viewer draws the selected one: a node between the topics it subscribes and
+// The list is one of four: the nodes in their namespace tree, the topics in
+// the topic namespace tree with the services in a group of their own, the
+// chains of the design under their components, or the flat topic table; each
+// sorts by a column
+// within its groups and filters by status. Above the node, topic and chain
+// lists a viewer draws the selected one: a node between the topics it
+// subscribes and
 // publishes with the services it calls and serves, a topic between its
 // publishers and subscribers, a service between its server and clients; a card of the diagram opens
-// its topic or node in the other list. The
+// its topic or node in the other list. A chain, what one set of clocks paces
+// or a group of events no clock reaches, takes the worst status of the topics
+// it runs over; its viewer lists them, each opening in the topic list, and
+// opens the chain in the Explore chains view. The selected chain is the
+// store's `chain`, the piece that view draws. The
 // rates flow only while the view is shown: it follows
 // the monitor of each connected session and releases it when hidden; the last
 // rates of a launch stay shown after it ended, until its unit is launched
@@ -34,6 +40,10 @@
     LISTS,
     SORT_KEYS,
     NODE_SORT_KEYS,
+    CHAIN_SORT_KEYS,
+    chainRows,
+    chainGroup,
+    compareChains,
     designTopics,
     observedTopics,
     mean,
@@ -66,6 +76,7 @@
   const SORT_KEY = "workbench.topicSort";
   const VIEWER_KEY = "workbench.topicViewerHeight";
   const NODE_SORT_KEY = "workbench.topicNodeSort";
+  const CHAIN_SORT_KEY = "workbench.topicChainSort";
 
   // Columns: label, sort key, meaning.
   const COLUMNS = [
@@ -106,8 +117,28 @@
     ["Unit", "unit", "compute unit"],
   ];
 
+  const CHAIN_COLUMNS = [
+    ["Status", "status", "worst status of the topics the chain runs over"],
+    ["Chain", "chain", ""],
+    [
+      "Declared",
+      "declared",
+      "rate of the clock that paces the chain, the lowest of several",
+    ],
+    ["Topics", "topics", "topics the chain runs over"],
+    [
+      "Problems",
+      "problems",
+      "its topics that are silent, in error, slow or fast",
+    ],
+    ["Nodes", "nodes", "nodes the chain runs through"],
+  ];
+
   // Sort keys of the columns holding figures.
   const NUMERIC = new Set([
+    "topics",
+    "problems",
+    "nodes",
     "hz",
     "declared",
     "callback",
@@ -167,6 +198,7 @@
     const sorts = {
       topic: storedSort(SORT_KEY, SORT_KEYS),
       node: storedSort(NODE_SORT_KEY, NODE_SORT_KEYS),
+      chain: storedSort(CHAIN_SORT_KEY, CHAIN_SORT_KEYS),
     };
     let query = "";
     // Groups opened or closed by hand, by list and path: true for open.
@@ -180,6 +212,12 @@
     // The selected node's member path, and the entity it stands for.
     let selectedNode = null;
     let nodeEntity = "";
+    // The chains of the shown mode's design, null until cut, and the key of
+    // the selected one, kept in the store under `chain` with the Explore
+    // chains view.
+    let chainModel = null;
+    store.define("chain", "");
+    let selectedChain = store.get("chain") || null;
     // Whether the next render unfolds the groups over the selected row and scrolls it into view.
     let reveal = false;
     // Whether the view, just shown, has yet to open on the selection.
@@ -640,11 +678,27 @@
       if (key !== designKey) return;
       entities = loaded;
       design = designTopics(entities, moved);
+      chainModel = await loadChains(mode);
+      if (key !== designKey) return;
       if (entitiesMode !== mode) foldDepths.clear();
       entitiesMode = mode;
       followEntity(store.get("entity"));
       openSelection();
       render();
+    }
+
+    // The chains of the mode's design, null where its structure does not load.
+    async function loadChains(mode) {
+      try {
+        const root = await SD.NamespaceTree.loadStructure(
+          config.dataBase,
+          mode,
+        );
+        return root ? window.ChainModel.of(root) : null;
+      } catch (error) {
+        console.error("topic rates chains:", error);
+        return null;
+      }
     }
 
     // A view just shown opens on the list of the selection, the topic before
@@ -694,6 +748,21 @@
       selectedNode = path;
       nodeEntity = path ? keyOfNode(path) : "";
       store.navigate({ entity: nodeEntity });
+    }
+
+    function selectChain(key) {
+      selectedChain = key || null;
+      store.navigate({ chain: key || "" });
+    }
+
+    // Opens a chain in the Explore chains view.
+    function openChain(key) {
+      store.navigate({
+        chain: key,
+        reading: "",
+        diagram: "chain_view",
+        activity: "explore",
+      });
     }
 
     // Opens a topic of the node diagram in the topic list.
@@ -844,6 +913,22 @@
       );
     }
 
+    // A chain matches by the status of any of its topics, and by its title or
+    // their names.
+    function matchesChain(row) {
+      if (
+        statuses.size &&
+        !row.topics.some((topic) => statuses.has(topic.status))
+      )
+        return false;
+      if (!query) return true;
+      const needle = query.toLowerCase();
+      return (
+        row.title.toLowerCase().includes(needle) ||
+        row.topics.some((topic) => topic.topic.toLowerCase().includes(needle))
+      );
+    }
+
     function endpointsTitle(row) {
       const lines = [];
       row.publishers.forEach((p) =>
@@ -918,6 +1003,101 @@
         element("td", "topic-node", row.unit),
       );
       return tr;
+    }
+
+    // The rates of a chain's clocks as one span, "once" for a clock that
+    // runs once, empty for a fragment.
+    function chainRate(row) {
+      if (!row.rates.length) return "";
+      const label = (rate) => (rate > 0 ? hzLabel(rate) : "once");
+      const [low, high] = [row.rates[0], row.rates[row.rates.length - 1]];
+      return low === high ? label(low) : `${label(low)}–${label(high)}`;
+    }
+
+    function chainRowElement(row) {
+      const tr = element("tr", "topic-row");
+      tr.dataset.chain = row.key;
+      if (row.key === selectedChain) tr.classList.add("chosen");
+      const { shortTitle } = SD.activities.explore?.chainList || {};
+      const name = element(
+        "span",
+        "topic-name",
+        shortTitle ? shortTitle(row.title) : row.title,
+      );
+      name.title =
+        row.kind === "fragment"
+          ? `${row.title}\nno clock reaches these events`
+          : row.title;
+      if (row.kind === "fragment") name.classList.add("undeclared");
+      const problems = element(
+        "td",
+        "topic-num",
+        row.problems.length ? String(row.problems.length) : "",
+      );
+      problems.title = row.problems
+        .map((topic) => `${topic.status} ${topic.topic}`)
+        .join("\n");
+      tr.append(
+        nameCell(row.status, name),
+        element("td", "topic-num muted", chainRate(row)),
+        element("td", "topic-num", String(row.topics.length)),
+        problems,
+        element("td", "topic-num", String(row.nodes)),
+      );
+      return tr;
+    }
+
+    // The selected chain over its list: its name with the way into the
+    // Explore chains view, and the topics it runs over, problems first, each
+    // opening in the topic list.
+    function chainCard(row) {
+      const card = element("div", "topic-chain");
+      const head = element("div", "topic-chain-head");
+      const open = element("button", "link-button", "Open in the chains view");
+      open.type = "button";
+      open.title = "Draws the chain in Explore";
+      open.addEventListener("click", () => openChain(row.key));
+      const rate = chainRate(row);
+      const facts = [
+        row.kind === "fragment"
+          ? "no clock"
+          : rate === "once"
+            ? rate
+            : `${rate} Hz`,
+        `${row.nodes} nodes`,
+        `${row.topics.length} topics`,
+      ];
+      if (row.problems.length) facts.push(`${row.problems.length} problems`);
+      head.append(
+        element("span", "topic-chain-title", row.title),
+        element("span", "topic-chain-facts", facts.filter(Boolean).join(" · ")),
+        open,
+      );
+      const topics = element("div", "topic-chain-topics");
+      row.topics.forEach((topic) => {
+        const item = element("button", "topic-chain-topic");
+        item.type = "button";
+        item.title = `${topic.topic}\nOpen in the topic list`;
+        item.append(
+          statusChip(topic.status),
+          element("span", "topic-name", topic.topic),
+          element(
+            "span",
+            "topic-chain-rate",
+            topic.hz === null || topic.hz === undefined
+              ? topic.declaredHz
+                ? `declared ${hzLabel(topic.declaredHz)} Hz`
+                : ""
+              : topic.declaredHz
+                ? `${hzLabel(topic.hz)} of ${hzLabel(topic.declaredHz)} Hz`
+                : `${hzLabel(topic.hz)} Hz`,
+          ),
+        );
+        item.addEventListener("click", () => openTopic(topic));
+        topics.appendChild(item);
+      });
+      card.append(head, topics);
+      return card;
     }
 
     function rowElement(row, flow) {
@@ -1180,12 +1360,21 @@
     }
 
     // The diagram of the selected node or topic over its list.
-    function renderViewer(rows, nodes) {
+    function renderViewer(rows, nodes, chains) {
       viewer.hidden = list === "table";
       divider.hidden = viewer.hidden;
       if (viewer.hidden) return;
       let content;
-      if (list === "node") {
+      if (list === "chain") {
+        const chain = chains.find((row) => row.key === selectedChain);
+        content = chain
+          ? chainCard(chain)
+          : hint(
+              selectedChain
+                ? `${selectedChain} is not listed.`
+                : "Select a chain to see the topics it runs over.",
+            );
+      } else if (list === "node") {
         const node = nodes.find((row) => row.node === selectedNode);
         content = node
           ? nodeDiagram(node, { openTopic })
@@ -1240,6 +1429,7 @@
 
       const nodes =
         list === "node" ? nodeRows(entities, rows, { undeclared }) : [];
+      const chains = list === "chain" ? chainRows(chainModel, rows) : [];
 
       // Nodes whose interfaces are marked: the selected topic's, else the entity's.
       const selected = rows.find((row) => row.topic === selectedTopic) || null;
@@ -1272,6 +1462,7 @@
       const counted = [`${rows.length - services} topics`];
       if (services) counted.push(`${services} services`);
       if (list === "node") counted.unshift(`${nodes.length} nodes`);
+      if (list === "chain") counted.unshift(`${chains.length} chains`);
       if (view.heading) counted.unshift(view.heading);
       summary.replaceChildren(
         element("span", "topic-summary-units", counted.join(" · ")),
@@ -1282,11 +1473,23 @@
         legend,
       );
 
-      renderViewer(rows, nodes);
+      renderViewer(rows, nodes, chains);
 
       const table = element("table", "topic-table");
       const body = element("tbody");
-      if (list === "node") {
+      if (list === "chain") {
+        const sort = sorts.chain;
+        table.classList.add("node-list");
+        table.appendChild(headElement(CHAIN_COLUMNS, sort, CHAIN_SORT_KEY));
+        const tree = groupTree(
+          chains.filter(matchesChain),
+          chainGroup,
+          compareChains(sort.key, sort.dir),
+        );
+        // A component is named, not a namespace.
+        tree.children.forEach((group) => (group.label = group.label.slice(1)));
+        appendTree(body, tree, 0, CHAIN_COLUMNS.length, chainRowElement);
+      } else if (list === "node") {
         const sort = sorts.node;
         table.classList.add("node-list");
         if (reveal && selectedNode) unfold(nodeGroup({ node: selectedNode }));
@@ -1334,7 +1537,11 @@
     tableHost.addEventListener("click", (event) => {
       const row = event.target.closest?.("tr.topic-row");
       if (!row) return;
-      if (list === "node") {
+      if (list === "chain") {
+        selectChain(
+          row.dataset.chain === selectedChain ? null : row.dataset.chain,
+        );
+      } else if (list === "node") {
         selectNode(row.dataset.node === selectedNode ? null : row.dataset.node);
       } else if (row.dataset.topic === selectedTopic) {
         selectedTopic = null;
@@ -1381,6 +1588,12 @@
         setList("topic");
         reveal = true;
       }
+      schedule();
+    });
+    // A chain chosen elsewhere, in the Explore chains view, is the one selected.
+    store.onChange("chain", (key) => {
+      if ((key || null) === selectedChain) return;
+      selectedChain = key || null;
       schedule();
     });
     SD.on("selection.clear", () => {

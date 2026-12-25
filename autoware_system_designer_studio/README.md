@@ -112,6 +112,13 @@ it are dimmed, a closed component standing for the nodes of the piece it holds, 
 between two ports that stay. A bar over the diagram controls names the piece, opens it in the chains
 view and drops the lens (`?chain=` cleared). With a search filter set, what both keep stays.
 
+The Topics view of the Launch activity lists the same chains as its "Chains" list, beside the nodes
+and the topics: a row per chain or fragment that runs over a listed topic, under its component, with
+the worst status of its topics, the rate of its clock, and the counts of its topics, of those that are
+silent, in error, slow or fast, and of its nodes. The status filter keeps a chain with a topic of a
+chosen status. The selected chain is the same `?chain=`; the viewer over the list names it, lists its
+topics, problems first, each opening in the topic list, and opens the chain in the chains view.
+
 The E/E activity draws an E/E architecture the system is declared for (`?architecture=`) from the
 record in the system's `deployment.json`, laid out from the record alone. Devices hosting an
 environment form the middle row, each with the interfaces its connections leave by; a device made
