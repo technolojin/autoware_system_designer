@@ -13,3 +13,5 @@
 // limitations under the License.
 
 //! Autoware System Designer builder: build.
+
+pub mod builder;
