@@ -12,6 +12,9 @@
 /log/
 /src/
 
+# cargo, for the package at the repository root
+/target/
+
 # Python
 *.pyc
 __pycache__/

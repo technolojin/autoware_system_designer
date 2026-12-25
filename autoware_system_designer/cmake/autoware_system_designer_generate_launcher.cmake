@@ -17,14 +17,7 @@ macro(autoware_system_designer_generate_launcher)
   set(DESIGN_DIR "${CMAKE_CURRENT_SOURCE_DIR}/design")
 
   if(EXISTS ${DESIGN_DIR})
-    if(NOT Python3_EXECUTABLE)
-      find_package(Python3 REQUIRED COMPONENTS Interpreter)
-    endif()
-
-    # Set up paths - use installed script paths from the found package
-    get_filename_component(_AWSD_SCRIPT_DIR "${autoware_system_designer_DIR}/../script" ABSOLUTE)
-    set(GENERATE_LAUNCHER_PY_SCRIPT "${_AWSD_SCRIPT_DIR}/generate_node_launcher.py")
-    set(SYSTEM_DESIGNER_RUNNER_SCRIPT "${_AWSD_SCRIPT_DIR}/system_designer_runner.py")
+    autoware_system_designer_find_awsd()
     set(LAUNCHER_FILE_DIR "${CMAKE_INSTALL_PREFIX}/share/${PROJECT_NAME}/launcher/")
 
     # Set up logging
@@ -45,9 +38,11 @@ macro(autoware_system_designer_generate_launcher)
         OUTPUT ${LAUNCHER_STAMP}
         COMMAND ${CMAKE_COMMAND} -E make_directory ${LAUNCHER_FILE_DIR}
         COMMAND ${CMAKE_COMMAND} -E make_directory ${LOG_DIR}
-        COMMAND ${Python3_EXECUTABLE} ${SYSTEM_DESIGNER_RUNNER_SCRIPT} run --log-file ${LOG_FILE} -- ${Python3_EXECUTABLE} ${GENERATE_LAUNCHER_PY_SCRIPT} ${NODE_YAML_FILES} ${LAUNCHER_FILE_DIR} --workspace-root ${WORKSPACE_ROOT}
+        COMMAND ${autoware_system_designer_AWSD_EXECUTABLE} node-launcher
+          ${NODE_YAML_FILES} ${LAUNCHER_FILE_DIR} --workspace-root ${WORKSPACE_ROOT} --log-file ${LOG_FILE}
         COMMAND ${CMAKE_COMMAND} -E touch ${LAUNCHER_STAMP}
-        DEPENDS ${NODE_YAML_FILES} ${GENERATE_LAUNCHER_PY_SCRIPT} ${SYSTEM_DESIGNER_RUNNER_SCRIPT}
+        DEPENDS ${NODE_YAML_FILES}
+          ${autoware_system_designer_AWSD_EXECUTABLE} ${autoware_system_designer_AWSD_TARGET}
         COMMENT "Generating node launcher files of ${PROJECT_NAME}. Terminal shows warnings/errors; full log: ${LOG_FILE}"
         VERBATIM
       )

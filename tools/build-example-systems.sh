@@ -3,23 +3,20 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
-COLLECT_MANIFESTS_SCRIPT="${REPO_ROOT}/autoware_system_designer/script/collect_system_design_manifests.py"
-DEPLOYMENT_PROCESS_SCRIPT="${REPO_ROOT}/autoware_system_designer/script/deployment_process.py"
-SYSTEM_DESIGNER_RUNNER_SCRIPT="${REPO_ROOT}/autoware_system_designer/script/system_designer_runner.py"
+AWSD_MANIFEST="${REPO_ROOT}/autoware_system_designer/rust/Cargo.toml"
 DEPLOYMENT_FILE="${REPO_ROOT}/demo/autoware_system_designer_demo_systems/deployment/type_alpha.deployments.yaml"
 
-if [[ ! -f "${COLLECT_MANIFESTS_SCRIPT}" ]]; then
-  echo "[build-system-design-examples] Missing script: ${COLLECT_MANIFESTS_SCRIPT}"
-  exit 1
-fi
+# awsd of this checkout, built by cargo when it is out of date. AWSD names a binary to run instead.
+awsd() {
+  if [[ -n "${AWSD:-}" ]]; then
+    "${AWSD}" "$@"
+  else
+    cargo run --quiet --release --locked --manifest-path "${AWSD_MANIFEST}" --package awsd-cli -- "$@"
+  fi
+}
 
-if [[ ! -f "${DEPLOYMENT_PROCESS_SCRIPT}" ]]; then
-  echo "[build-system-design-examples] Missing script: ${DEPLOYMENT_PROCESS_SCRIPT}"
-  exit 1
-fi
-
-if [[ ! -f "${SYSTEM_DESIGNER_RUNNER_SCRIPT}" ]]; then
-  echo "[build-system-design-examples] Missing script: ${SYSTEM_DESIGNER_RUNNER_SCRIPT}"
+if [[ -z "${AWSD:-}" ]] && ! command -v cargo > /dev/null; then
+  echo "[build-system-design-examples] cargo not found: install Rust, or set AWSD to an awsd binary"
   exit 1
 fi
 
@@ -42,22 +39,20 @@ trap cleanup EXIT INT TERM
 mkdir -p "${MANIFEST_DIR}" "${OUTPUT_DIR}" "${TEMP_INSTALL_PREFIX}"
 
 echo "[build-system-design-examples] Collecting manifests (source mode, no build required)..."
-python3 "${COLLECT_MANIFESTS_SCRIPT}" \
+awsd collect \
   "${REPO_ROOT}" \
   "${MANIFEST_DIR}" \
   "${TEMP_INSTALL_PREFIX}" \
   --package-map-mode source
 
-echo "[build-system-design-examples] Running deployment_process.py via system_designer_runner.py..."
-PYTHONPATH="${REPO_ROOT}/autoware_system_designer:${PYTHONPATH:-}" \
-  python3 "${SYSTEM_DESIGNER_RUNNER_SCRIPT}" deploy \
-    --log-file "${LOG_FILE}" \
-    --strict on \
-    --print-level ERROR \
-    --print-stdout \
-    "${DEPLOYMENT_PROCESS_SCRIPT}" \
-    "${DEPLOYMENT_FILE}" \
-    "${MANIFEST_DIR}" \
-    "${OUTPUT_DIR}"
+echo "[build-system-design-examples] Running awsd deploy..."
+awsd deploy \
+  --log-file "${LOG_FILE}" \
+  --strict on \
+  --print-level ERROR \
+  --print-stdout \
+  "${DEPLOYMENT_FILE}" \
+  "${MANIFEST_DIR}" \
+  "${OUTPUT_DIR}"
 
 echo "[build-system-design-examples] Deploy generation completed successfully. Log: ${LOG_FILE}"

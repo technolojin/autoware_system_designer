@@ -1,0 +1,77 @@
+# awsd as one package at the repository root.
+#
+# pre-commit installs the hook `lint-system-design-format` with `cargo install --bins --path .` here, and cargo
+# installs no binary from a virtual manifest. This package compiles the sources of the awsd-cli crate against the
+# crates of the Cargo workspace in autoware_system_designer/rust, which stays where it is: the ROS package is
+# released on its own. `cargo test -p awsd-cli --test root_package` fails when this file or Cargo.lock no longer
+# agrees with that workspace.
+
+[package]
+name = "awsd-pre-commit"
+description = "Autoware System Designer builder: command line, built from the repository root"
+version = "0.7.0"
+edition = "2021"
+rust-version = "1.75"
+license = "Apache-2.0"
+authors = ["Taekjin Lee <taekjin.lee@tier4.jp>"]
+repository = "https://github.com/autowarefoundation/autoware_system_designer"
+publish = false
+autobins = false
+autoexamples = false
+autotests = false
+autobenches = false
+
+[[bin]]
+name = "awsd"
+path = "autoware_system_designer/rust/awsd-cli/src/main.rs"
+
+# The dependencies of awsd-cli.
+[dependencies]
+awsd-base = { path = "autoware_system_designer/rust/awsd-base" }
+awsd-schema = { path = "autoware_system_designer/rust/awsd-schema" }
+awsd-model = { path = "autoware_system_designer/rust/awsd-model" }
+awsd-export = { path = "autoware_system_designer/rust/awsd-export" }
+awsd-build = { path = "autoware_system_designer/rust/awsd-build" }
+awsd-generate = { path = "autoware_system_designer/rust/awsd-generate" }
+indexmap = "2"
+
+# The version of every crate from the registry, as autoware_system_designer/rust/Cargo.lock holds it.
+# `cargo install --path .` of cargo 1.75 does not read Cargo.lock, and the newest versions need a newer cargo.
+# The condition is never true and no feature is asked for, so these lines choose versions and build nothing.
+[target.'cfg(any())'.dependencies]
+aho-corasick = { version = "=1.1.5", default-features = false }
+block-buffer = { version = "=0.10.4", default-features = false }
+cfg-if = { version = "=1.0.5", default-features = false }
+cpufeatures = { version = "=0.2.17", default-features = false }
+crypto-common = { version = "=0.1.7", default-features = false }
+digest = { version = "=0.10.7", default-features = false }
+equivalent = { version = "=1.0.3", default-features = false }
+foldhash = { version = "=0.2.0", default-features = false }
+generic-array = { version = "=0.14.7", default-features = false }
+hashbrown = { version = "=0.16.1", default-features = false }
+indexmap = { version = "=2.11.4", default-features = false }
+itoa = { version = "=1.0.19", default-features = false }
+libc = { version = "=0.2.192", default-features = false }
+memchr = { version = "=2.8.4", default-features = false }
+memo-map = { version = "=0.3.4", default-features = false }
+minijinja = { version = "=2.24.0", default-features = false }
+proc-macro2 = { version = "=1.0.107", default-features = false }
+quote = { version = "=1.0.47", default-features = false }
+regex = { version = "=1.13.2", default-features = false }
+regex-automata = { version = "=0.4.19", default-features = false }
+regex-syntax = { version = "=0.8.12", default-features = false }
+roxmltree = { version = "=0.20.0", default-features = false }
+serde = { version = "=1.0.230", default-features = false }
+serde_core = { version = "=1.0.230", default-features = false }
+serde_derive = { version = "=1.0.230", default-features = false }
+serde_json = { version = "=1.0.157", default-features = false }
+sha2 = { version = "=0.10.9", default-features = false }
+syn = { version = "=3.0.10", default-features = false }
+typenum = { version = "=1.20.1", default-features = false }
+unicode-ident = { version = "=1.0.27", default-features = false }
+version_check = { version = "=0.9.5", default-features = false }
+zmij = { version = "=1.0.23", default-features = false }
+
+# The crates below autoware_system_designer/rust belong to the workspace there.
+[workspace]
+exclude = ["autoware_system_designer/rust"]

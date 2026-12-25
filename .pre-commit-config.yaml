@@ -69,12 +69,16 @@ repos:
       - id: lint-system-design-format
         name: lint system design format
         description: Lint Autoware System Design Format YAML files
-        entry: python3 autoware_system_designer/autoware_system_designer/linter/run_lint.py
+        # awsd of this checkout: cargo builds it on the first run and after a change.
+        entry: >-
+          cargo run --quiet --release --locked
+          --manifest-path autoware_system_designer/rust/Cargo.toml --package awsd-cli -- lint
         language: system
         files: \.(node|module|system|parameter_set)\.yaml$
         exclude: ^autoware_system_designer/test/fixtures/
         pass_filenames: true
-        require_serial: false
+        # One cargo at a time: parallel runs would wait for the lock of the build directory.
+        require_serial: true
 
       - id: check-version-sync
         name: check version sync
@@ -86,7 +90,7 @@ repos:
 
       - id: build-example-systems
         name: build example systems
-        description: Generate manifests and run deployment_process.py for type_alpha.deployments
+        description: Collect manifests and build type_alpha.deployments with awsd
         entry: bash tools/build-example-systems.sh
         language: system
         always_run: true

@@ -18,11 +18,6 @@ jobs:
         with:
           python-version: "3.10"
 
-      - name: Install dependencies
-        run: |
-          pip install -r autoware_system_designer/requirements.txt
-          pip install -e autoware_system_designer
-
       - name: build example systems
         uses: pre-commit/action@v3.0.1
         with:

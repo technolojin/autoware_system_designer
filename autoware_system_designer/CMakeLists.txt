@@ -28,6 +28,15 @@ install(
   DESTINATION lib/${PROJECT_NAME}
 )
 
+# The macros of this package, called in this build tree, run the binary built here and wait for it.
+set(autoware_system_designer_AWSD_EXECUTABLE "${AWSD_CARGO_TARGET_DIR}/release/awsd")
+set(autoware_system_designer_AWSD_TARGET awsd)
+include(cmake/autoware_system_designer_awsd.cmake)
+include(cmake/autoware_system_designer_build_deploy.cmake)
+include(cmake/autoware_system_designer_generate_launcher.cmake)
+include(cmake/autoware_system_designer_generate_param_files.cmake)
+include(cmake/autoware_system_designer_parameter.cmake)
+
 # Install scripts to share directory
 install(
   DIRECTORY script/

@@ -6,22 +6,19 @@ inputs:
     required: false
     default: .
   python_version:
-    description: Python version to use
+    description: Unused. The linter is awsd, built with the cargo of the runner; kept for callers that pass it.
     required: false
     default: "3.10"
 
 runs:
   using: composite
   steps:
-    - name: Set up Python
-      uses: actions/setup-python@v5
-      with:
-        python-version: ${{ inputs.python_version }}
-
-    - name: Install autoware_system_designer dependencies
+    - name: Build awsd
       run: |
-        pip install -r ${{ github.action_path }}/autoware_system_designer/requirements.txt
-        pip install -e ${{ github.action_path }}/autoware_system_designer
+        cargo build --release --locked \
+          --manifest-path "${{ github.action_path }}/autoware_system_designer/rust/Cargo.toml" \
+          --package awsd-cli \
+          --target-dir "${{ runner.temp }}/awsd"
       shell: bash
 
     - name: Find design files
@@ -49,7 +46,7 @@ runs:
       if: steps.find-files.outputs.files > 0
       run: |
         cd ${{ github.workspace }}
-        autoware-system-designer-lint \
+        "${{ runner.temp }}/awsd/release/awsd" lint \
           --format github-actions \
           $(cat /tmp/design_files.txt | sed 's|^\./||' | tr '\n' ' ')
       shell: bash

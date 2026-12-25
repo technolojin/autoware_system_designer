@@ -61,37 +61,7 @@ macro(autoware_system_designer_build_deploy project_name)
     endforeach()
   endif()
 
-  # Always call find_package so Python3_VERSION_MAJOR/MINOR are guaranteed set,
-  # even when the caller already found Python3 before invoking this macro.
-  find_package(Python3 REQUIRED COMPONENTS Interpreter)
-
-  # autoware_system_designer_DIR = <prefix>/share/autoware_system_designer/cmake
-  get_filename_component(_AWSD_SCRIPT_DIR "${autoware_system_designer_DIR}/../script" ABSOLUTE)
-  set(BUILD_PY_SCRIPT "${_AWSD_SCRIPT_DIR}/deployment_process.py")
-  set(COLLECT_MANIFESTS_SCRIPT "${_AWSD_SCRIPT_DIR}/collect_system_design_manifests.py")
-  set(SYSTEM_DESIGNER_RUNNER_SCRIPT "${_AWSD_SCRIPT_DIR}/system_designer_runner.py")
-
-  # Derive the installed Python package dir from the interpreter version.
-  # Glob + lexicographic sort mis-orders versions (e.g. python3.10 sorts before python3.9),
-  # so we use Python3_VERSION_MAJOR/MINOR to construct the exact path instead.
-  get_filename_component(_AWSD_INSTALL_PREFIX "${autoware_system_designer_DIR}/../../.." ABSOLUTE)
-  set(_AWSD_PYVER "${Python3_VERSION_MAJOR}.${Python3_VERSION_MINOR}")
-  set(_AWSD_PYTHON_PATH "")
-  foreach(_AWSD_SUBDIR
-      "local/lib/python${_AWSD_PYVER}/dist-packages"
-      "local/lib/python${_AWSD_PYVER}/site-packages"
-      "lib/python${_AWSD_PYVER}/dist-packages"
-      "lib/python${_AWSD_PYVER}/site-packages"
-  )
-    if(EXISTS "${_AWSD_INSTALL_PREFIX}/${_AWSD_SUBDIR}")
-      set(_AWSD_PYTHON_PATH "${_AWSD_INSTALL_PREFIX}/${_AWSD_SUBDIR}")
-      break()
-    endif()
-  endforeach()
-  set(_AWSD_PYTHONPATH_ARGS "")
-  if(_AWSD_PYTHON_PATH)
-    set(_AWSD_PYTHONPATH_ARGS "PYTHONPATH=${_AWSD_PYTHON_PATH}")
-  endif()
+  autoware_system_designer_find_awsd()
 
   set(OUTPUT_ROOT_DIR "${CMAKE_INSTALL_PREFIX}/share/${CMAKE_PROJECT_NAME}/")
   get_filename_component(WORKSPACE_ROOT "${CMAKE_BINARY_DIR}/../.." ABSOLUTE)
@@ -172,35 +142,35 @@ macro(autoware_system_designer_build_deploy project_name)
     add_custom_target(${_COLLECT_TARGET} ALL
       COMMAND ${CMAKE_COMMAND} -E make_directory ${LOG_DIR}
       COMMAND ${CMAKE_COMMAND} -E rm -rf ${SYSTEM_DESIGNER_RESOURCE_DIR}
-      COMMAND ${Python3_EXECUTABLE} ${SYSTEM_DESIGNER_RUNNER_SCRIPT} run
-        --log-file ${LOG_DIR}/collect_system_design_manifests.log --
-        ${Python3_EXECUTABLE} ${COLLECT_MANIFESTS_SCRIPT}
-          ${CMAKE_SOURCE_DIR}
-          ${SYSTEM_DESIGNER_RESOURCE_DIR}
-          ${CMAKE_INSTALL_PREFIX}
-          --anchor ${_MANIFEST_ANCHOR}
-          --workspace-root ${WORKSPACE_ROOT}
-          ${_COLLECT_EXTRA_ARGS}
+      COMMAND ${autoware_system_designer_AWSD_EXECUTABLE} collect
+        ${CMAKE_SOURCE_DIR}
+        ${SYSTEM_DESIGNER_RESOURCE_DIR}
+        ${CMAKE_INSTALL_PREFIX}
+        --anchor ${_MANIFEST_ANCHOR}
+        --workspace-root ${WORKSPACE_ROOT}
+        ${_COLLECT_EXTRA_ARGS}
+        --log-file ${LOG_DIR}/collect_system_design_manifests.log
       COMMENT "Collecting system design manifests; full log: ${LOG_DIR}/collect_system_design_manifests.log"
     )
+    # An installed awsd needs no ordering; the one of this build tree has to be built first.
+    if(autoware_system_designer_AWSD_TARGET)
+      add_dependencies(${_COLLECT_TARGET} ${autoware_system_designer_AWSD_TARGET})
+    endif()
   endif()
 
   add_custom_target(run_build_py_${_INPUT_NAME} ALL
     COMMAND ${CMAKE_COMMAND} -E env
-      ${_AWSD_PYTHONPATH_ARGS}
       AUTOWARE_SYSTEM_DESIGNER_BUILD_DEPLOY_STRICT=${AUTOWARE_SYSTEM_DESIGNER_BUILD_DEPLOY_STRICT}
-      ${Python3_EXECUTABLE} ${SYSTEM_DESIGNER_RUNNER_SCRIPT}
-        deploy
+      ${autoware_system_designer_AWSD_EXECUTABLE} deploy
         --log-file ${LOG_FILE}
         --print-level ${_PRINT_LEVEL}
         --strict ${_STRICT_MODE_CLI}
         --package ${CMAKE_PROJECT_NAME}
-        ${BUILD_PY_SCRIPT}
         ${_DEPLOYMENT_FILE}
         ${SYSTEM_DESIGNER_RESOURCE_DIR}
         ${OUTPUT_ROOT_DIR}
         ${_WORKSPACE_ARGS}
-    COMMENT "Running build.py script ${_LOG_DESC}. PRINT_LEVEL=${_PRINT_LEVEL}, STRICT=${_STRICT_MODE} (env default=${AUTOWARE_SYSTEM_DESIGNER_BUILD_DEPLOY_STRICT}); full log: ${LOG_FILE}"
+    COMMENT "Running awsd deploy ${_LOG_DESC}. PRINT_LEVEL=${_PRINT_LEVEL}, STRICT=${_STRICT_MODE} (env default=${AUTOWARE_SYSTEM_DESIGNER_BUILD_DEPLOY_STRICT}); full log: ${LOG_FILE}"
   )
   add_dependencies(run_build_py_${_INPUT_NAME} ${_COLLECT_TARGET})
   autoware_system_designer_generated_param_files_target(_GENERATED_PARAM_FILES_TARGET)

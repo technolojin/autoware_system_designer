@@ -32,10 +32,11 @@ endfunction()
 #     [DEPENDS <file>...]
 #   )
 #
-# The script defines generate(args) -> {output: ros__parameters}, called with ARGS; the tool
-# writes each returned '/**' parameter file. OUTPUTS are paths relative to the package share
-# directory and must match the returned files. Relative SCRIPT and DEPENDS paths resolve against
-# the current source directory; DEPENDS lists the files the script reads.
+# The script defines generate(args) -> {output: ros__parameters}, called with ARGS; awsd runs it
+# with the Python interpreter and writes each returned '/**' parameter file. OUTPUTS are paths
+# relative to the package share directory and must match the returned files. Relative SCRIPT and
+# DEPENDS paths resolve against the current source directory; DEPENDS lists the files the script
+# reads.
 function(autoware_system_designer_generate_param_files name)
   cmake_parse_arguments(ARG "" "SCRIPT" "OUTPUTS;ARGS;DEPENDS" ${ARGN})
   if(NOT ARG_SCRIPT OR NOT ARG_OUTPUTS)
@@ -45,8 +46,7 @@ function(autoware_system_designer_generate_param_files name)
   if(NOT Python3_EXECUTABLE)
     find_package(Python3 REQUIRED COMPONENTS Interpreter)
   endif()
-  get_filename_component(_AWSD_SCRIPT_DIR "${autoware_system_designer_DIR}/../script" ABSOLUTE)
-  set(_TOOL "${_AWSD_SCRIPT_DIR}/generate_param_files.py")
+  autoware_system_designer_find_awsd()
   get_filename_component(_SCRIPT "${ARG_SCRIPT}" ABSOLUTE BASE_DIR "${CMAKE_CURRENT_SOURCE_DIR}")
   set(_SHARE_DIR "${CMAKE_INSTALL_PREFIX}/share/${PROJECT_NAME}")
 
@@ -62,9 +62,11 @@ function(autoware_system_designer_generate_param_files name)
 
   add_custom_command(
     OUTPUT ${_OUTPUTS}
-    COMMAND ${Python3_EXECUTABLE} ${_TOOL} ${_SCRIPT} ${_SHARE_DIR}
-      --package-dir ${CMAKE_CURRENT_SOURCE_DIR} --outputs ${ARG_OUTPUTS} -- ${ARG_ARGS}
-    DEPENDS ${_TOOL} ${_SCRIPT} ${_DEPENDS}
+    COMMAND ${autoware_system_designer_AWSD_EXECUTABLE} param-files ${_SCRIPT} ${_SHARE_DIR}
+      --package-dir ${CMAKE_CURRENT_SOURCE_DIR} --python ${Python3_EXECUTABLE}
+      --outputs ${ARG_OUTPUTS} -- ${ARG_ARGS}
+    DEPENDS ${_SCRIPT} ${_DEPENDS}
+      ${autoware_system_designer_AWSD_EXECUTABLE} ${autoware_system_designer_AWSD_TARGET}
     COMMENT "Generating ${name} parameter files of ${PROJECT_NAME}"
     VERBATIM
   )
@@ -110,9 +112,7 @@ function(autoware_system_designer_generate_robot_description)
     message(FATAL_ERROR "autoware_system_designer_generate_robot_description: xacro not found")
   endif()
 
-  get_filename_component(_AWSD_SCRIPT_DIR "${autoware_system_designer_DIR}/../script" ABSOLUTE)
-  set(_SCRIPT "${_AWSD_SCRIPT_DIR}/generate_robot_description.py")
-  set(_WRITER "${_AWSD_SCRIPT_DIR}/generate_param_files.py")
+  autoware_system_designer_find_awsd()
   get_filename_component(_XACRO "${ARG_XACRO}" ABSOLUTE BASE_DIR "${CMAKE_CURRENT_SOURCE_DIR}")
   set(_SHARE_DIR "${CMAKE_INSTALL_PREFIX}/share/${PROJECT_NAME}")
 
@@ -141,9 +141,10 @@ function(autoware_system_designer_generate_robot_description)
     set(_OUTPUT "${_SHARE_DIR}/${_REL_DIR}/${ARG_OUTPUT_NAME}")
     add_custom_command(
       OUTPUT ${_OUTPUT}
-      COMMAND ${Python3_EXECUTABLE} ${_SCRIPT} ${_XACRO} ${_OUTPUT}
-        --package-dir ${CMAKE_CURRENT_SOURCE_DIR} ${_MAPPINGS}
-      DEPENDS ${_SCRIPT} ${_WRITER} ${_XACRO} ${_XACRO_DEPS}
+      COMMAND ${autoware_system_designer_AWSD_EXECUTABLE} robot-description ${_XACRO} ${_OUTPUT}
+        --package-dir ${CMAKE_CURRENT_SOURCE_DIR} --python ${Python3_EXECUTABLE} ${_MAPPINGS}
+      DEPENDS ${_XACRO} ${_XACRO_DEPS}
+        ${autoware_system_designer_AWSD_EXECUTABLE} ${autoware_system_designer_AWSD_TARGET}
       COMMENT "Generating robot description of ${_REL_DIR}"
       VERBATIM
     )

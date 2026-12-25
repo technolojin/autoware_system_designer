@@ -1,6 +1,6 @@
 - id: lint-system-design-format
   name: Lint Autoware System Design Format
   description: Lint autoware system design format YAML files (.node.yaml, .module.yaml, .system.yaml, .parameter_set.yaml)
-  entry: autoware-system-designer-lint
-  language: python
+  entry: awsd lint
+  language: rust
   files: \.(node|module|system|parameter_set)\.yaml$
