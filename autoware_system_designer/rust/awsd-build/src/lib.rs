@@ -15,3 +15,4 @@
 //! Autoware System Designer builder: build.
 
 pub mod builder;
+pub mod deploy;

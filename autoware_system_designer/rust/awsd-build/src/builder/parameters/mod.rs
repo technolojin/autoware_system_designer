@@ -14,7 +14,15 @@
 
 //! Parameters of node instances: substitutions, parameter files, launch-time values.
 
+pub mod debug_switch;
+pub mod global_parameters;
 pub mod launch_parameters;
+pub mod node_parameters;
 pub mod param_file;
+pub mod parameter_manager;
+pub mod parameter_paths;
 pub mod parameter_resolver;
+pub mod parameter_set_applier;
 pub mod pyexpr;
+pub mod set_application;
+pub mod substitution;

@@ -15,6 +15,13 @@
 //! Builder of a deployment: parameters, compute units.
 
 pub mod compute_units;
+pub mod config;
+pub mod deployment_instance;
+pub mod domain_bridges;
 pub mod ee_architecture;
+pub mod export;
+pub mod graph;
+pub mod instances;
 pub mod modes;
+pub mod observations;
 pub mod parameters;
