@@ -12,4 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Autoware System Designer builder: generate.
+//! Autoware System Designer builder: launch files and other files generated from a build.
+
+pub mod generator;

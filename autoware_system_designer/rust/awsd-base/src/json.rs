@@ -52,6 +52,237 @@ fn from_serde(value: serde_json::Value) -> Value {
     }
 }
 
+/// `json.loads(text)` as Python's decoder reads: `NaN`, `Infinity` and `-Infinity` are floats, and a document
+/// that cannot be read fails with the text of Python's `JSONDecodeError`. An integer outside 64 bits is read as a
+/// float.
+pub fn loads_python(text: &str) -> Result<Value, String> {
+    let mut decoder = Decoder {
+        text,
+        bytes: text.as_bytes(),
+        depth: 0,
+    };
+    if text.starts_with('\u{feff}') {
+        return Err(decoder.error("Unexpected UTF-8 BOM (decode using utf-8-sig)", 0));
+    }
+    let start = decoder.skip_whitespace(0);
+    let (value, end) = decoder.value(start)?;
+    let end = decoder.skip_whitespace(end);
+    if end != text.len() {
+        return Err(decoder.error("Extra data", end));
+    }
+    Ok(value)
+}
+
+/// Nesting at which Python gives up with a `RecursionError`.
+const MAX_DEPTH: usize = 990;
+
+/// A value read from a text and the place after it, or the message of the decoding error.
+type Decoded = Result<(Value, usize), String>;
+
+struct Decoder<'a> {
+    text: &'a str,
+    bytes: &'a [u8],
+    depth: usize,
+}
+
+impl Decoder<'_> {
+    /// `JSONDecodeError(message, doc, pos)` as text; positions count characters.
+    fn error(&self, message: &str, at: usize) -> String {
+        let before = &self.text[..at.min(self.text.len())];
+        let position = before.chars().count();
+        let line = before.matches('\n').count() + 1;
+        let column = match before.rfind('\n') {
+            Some(index) => before[index + 1..].chars().count() + 1,
+            None => position + 1,
+        };
+        format!("{message}: line {line} column {column} (char {position})")
+    }
+
+    fn skip_whitespace(&self, mut at: usize) -> usize {
+        while matches!(self.bytes.get(at), Some(b' ' | b'\t' | b'\n' | b'\r')) {
+            at += 1;
+        }
+        at
+    }
+
+    fn value(&mut self, at: usize) -> Decoded {
+        let rest = &self.bytes[at.min(self.bytes.len())..];
+        match rest.first() {
+            Some(b'"') => self.string(at + 1).map(|(text, end)| (Value::Str(text), end)),
+            Some(b'{') => self.nested(at, Self::object),
+            Some(b'[') => self.nested(at, Self::array),
+            Some(b'n') if rest.starts_with(b"null") => Ok((Value::Null, at + 4)),
+            Some(b't') if rest.starts_with(b"true") => Ok((Value::Bool(true), at + 4)),
+            Some(b'f') if rest.starts_with(b"false") => Ok((Value::Bool(false), at + 5)),
+            Some(b'N') if rest.starts_with(b"NaN") => Ok((Value::Float(f64::NAN), at + 3)),
+            Some(b'I') if rest.starts_with(b"Infinity") => Ok((Value::Float(f64::INFINITY), at + 8)),
+            _ => match self.number(at) {
+                Some(found) => Ok(found),
+                None if rest.starts_with(b"-Infinity") => Ok((Value::Float(f64::NEG_INFINITY), at + 9)),
+                None => Err(self.error("Expecting value", at)),
+            },
+        }
+    }
+
+    fn nested(&mut self, at: usize, read: fn(&mut Self, usize) -> Decoded) -> Decoded {
+        if self.depth >= MAX_DEPTH {
+            return Err("maximum recursion depth exceeded while decoding a JSON document".to_string());
+        }
+        self.depth += 1;
+        let found = read(self, at + 1);
+        self.depth -= 1;
+        found
+    }
+
+    /// `-?(0|[1-9][0-9]*)(\.[0-9]+)?([eE][-+]?[0-9]+)?` at a position.
+    fn number(&self, at: usize) -> Option<(Value, usize)> {
+        let digits = |mut index: usize| {
+            while matches!(self.bytes.get(index), Some(b'0'..=b'9')) {
+                index += 1;
+            }
+            index
+        };
+        let mut end = at;
+        if self.bytes.get(end) == Some(&b'-') {
+            end += 1;
+        }
+        end = match self.bytes.get(end) {
+            Some(b'0') => end + 1,
+            Some(b'1'..=b'9') => digits(end),
+            _ => return None,
+        };
+        let mut is_float = false;
+        if self.bytes.get(end) == Some(&b'.') && matches!(self.bytes.get(end + 1), Some(b'0'..=b'9')) {
+            end = digits(end + 1);
+            is_float = true;
+        }
+        if matches!(self.bytes.get(end), Some(b'e' | b'E')) {
+            let mut exponent = end + 1;
+            if matches!(self.bytes.get(exponent), Some(b'-' | b'+')) {
+                exponent += 1;
+            }
+            if matches!(self.bytes.get(exponent), Some(b'0'..=b'9')) {
+                end = digits(exponent);
+                is_float = true;
+            }
+        }
+        let text = &self.text[at..end];
+        if !is_float {
+            if let Ok(number) = text.parse::<i64>() {
+                return Some((Value::Int(number), end));
+            }
+        }
+        text.parse::<f64>().ok().map(|number| (Value::Float(number), end))
+    }
+
+    /// The string whose opening quote ends before `begin`.
+    fn string(&self, begin: usize) -> Result<(String, usize), String> {
+        let unterminated = || self.error("Unterminated string starting at", begin - 1);
+        let mut out = String::new();
+        let mut at = begin;
+        loop {
+            let chunk_start = at;
+            while let Some(byte) = self.bytes.get(at) {
+                if matches!(byte, b'"' | b'\\') || *byte < 0x20 {
+                    break;
+                }
+                at += 1;
+            }
+            out.push_str(&self.text[chunk_start..at]);
+            match self.bytes.get(at) {
+                None => return Err(unterminated()),
+                Some(b'"') => return Ok((out, at + 1)),
+                Some(b'\\') => {}
+                Some(_) => return Err(self.error("Invalid control character at", at)),
+            }
+            let escape = *self.bytes.get(at + 1).ok_or_else(unterminated)?;
+            at += 2;
+            let character = match escape {
+                b'"' => '"',
+                b'\\' => '\\',
+                b'/' => '/',
+                b'b' => '\u{8}',
+                b'f' => '\u{c}',
+                b'n' => '\n',
+                b'r' => '\r',
+                b't' => '\t',
+                b'u' => {
+                    let unit = self
+                        .hex4(at)
+                        .ok_or_else(|| self.error("Invalid \\uXXXX escape", at - 1))?;
+                    at += 4;
+                    let mut code = u32::from(unit);
+                    if (0xd800..0xdc00).contains(&code) && self.bytes[at..].starts_with(b"\\u") {
+                        if let Some(low) = self.hex4(at + 2).filter(|low| (0xdc00..0xe000).contains(low)) {
+                            code = 0x10000 + ((code - 0xd800) << 10) + (u32::from(low) - 0xdc00);
+                            at += 6;
+                        }
+                    }
+                    // A surrogate that stands alone is no character of a Rust string.
+                    char::from_u32(code).unwrap_or('\u{fffd}')
+                }
+                _ => return Err(self.error("Invalid \\escape", at - 2)),
+            };
+            out.push(character);
+        }
+    }
+
+    fn hex4(&self, at: usize) -> Option<u16> {
+        let digits = self.bytes.get(at..at + 4)?;
+        if !digits.iter().all(u8::is_ascii_hexdigit) {
+            return None;
+        }
+        u16::from_str_radix(std::str::from_utf8(digits).ok()?, 16).ok()
+    }
+
+    /// The object whose opening brace ends before `at`.
+    fn object(&mut self, at: usize) -> Decoded {
+        let mut map = Map::new();
+        let mut at = self.skip_whitespace(at);
+        if self.bytes.get(at) == Some(&b'}') {
+            return Ok((Value::Map(map), at + 1));
+        }
+        loop {
+            if self.bytes.get(at) != Some(&b'"') {
+                return Err(self.error("Expecting property name enclosed in double quotes", at));
+            }
+            let (key, end) = self.string(at + 1)?;
+            at = self.skip_whitespace(end);
+            if self.bytes.get(at) != Some(&b':') {
+                return Err(self.error("Expecting ':' delimiter", at));
+            }
+            at = self.skip_whitespace(at + 1);
+            let (value, end) = self.value(at)?;
+            map.insert(key, value);
+            at = self.skip_whitespace(end);
+            match self.bytes.get(at) {
+                Some(b'}') => return Ok((Value::Map(map), at + 1)),
+                Some(b',') => at = self.skip_whitespace(at + 1),
+                _ => return Err(self.error("Expecting ',' delimiter", at)),
+            }
+        }
+    }
+
+    /// The array whose opening bracket ends before `at`.
+    fn array(&mut self, at: usize) -> Decoded {
+        let mut items = Vec::new();
+        let mut at = self.skip_whitespace(at);
+        if self.bytes.get(at) == Some(&b']') {
+            return Ok((Value::List(items), at + 1));
+        }
+        loop {
+            let (value, end) = self.value(at)?;
+            items.push(value);
+            at = self.skip_whitespace(end);
+            match self.bytes.get(at) {
+                Some(b']') => return Ok((Value::List(items), at + 1)),
+                Some(b',') => at = self.skip_whitespace(at + 1),
+                _ => return Err(self.error("Expecting ',' delimiter", at)),
+            }
+        }
+    }
+}
+
 /// `json.dumps(value, ensure_ascii=True)` in the given layout.
 pub fn dumps(value: &Value, style: JsonStyle) -> String {
     let mut out = String::new();
@@ -225,6 +456,58 @@ mod tests {
             r#"{"a": 2, "b": 1}"#
         );
         assert_eq!(quote("😀"), "\"\\ud83d\\ude00\"");
+    }
+
+    #[test]
+    fn loads_python_reads_what_python_writes() {
+        let value =
+            loads_python(" {\"z\": -0, \"a\": [1.0, -2e3, NaN, Infinity, -Infinity], \"s\": \"\\ud83d\\ude00\\n\"} ");
+        assert_eq!(
+            value.unwrap().py_repr(),
+            "{'z': 0, 'a': [1.0, -2000.0, nan, inf, -inf], 's': '😀\\n'}"
+        );
+        assert_eq!(
+            loads_python("").unwrap_err(),
+            "Expecting value: line 1 column 1 (char 0)"
+        );
+        assert_eq!(
+            loads_python("[1,]").unwrap_err(),
+            "Expecting value: line 1 column 4 (char 3)"
+        );
+        assert_eq!(
+            loads_python("{\"a\":1,\n}").unwrap_err(),
+            "Expecting property name enclosed in double quotes: line 2 column 1 (char 8)"
+        );
+        assert_eq!(
+            loads_python("{\"a\" 1}").unwrap_err(),
+            "Expecting ':' delimiter: line 1 column 6 (char 5)"
+        );
+        assert_eq!(
+            loads_python("[1 2]").unwrap_err(),
+            "Expecting ',' delimiter: line 1 column 4 (char 3)"
+        );
+        assert_eq!(loads_python("1 2").unwrap_err(), "Extra data: line 1 column 3 (char 2)");
+        assert_eq!(
+            loads_python("\"é").unwrap_err(),
+            "Unterminated string starting at: line 1 column 1 (char 0)"
+        );
+        assert_eq!(
+            loads_python("\"\\x\"").unwrap_err(),
+            "Invalid \\escape: line 1 column 2 (char 1)"
+        );
+        assert_eq!(
+            loads_python("\"\\u12\"").unwrap_err(),
+            "Invalid \\uXXXX escape: line 1 column 3 (char 2)"
+        );
+        assert_eq!(
+            loads_python("\"a\nb\"").unwrap_err(),
+            "Invalid control character at: line 1 column 3 (char 2)"
+        );
+        assert_eq!(loads_python("01").unwrap_err(), "Extra data: line 1 column 2 (char 1)");
+        assert_eq!(
+            loads_python("-").unwrap_err(),
+            "Expecting value: line 1 column 1 (char 0)"
+        );
     }
 
     #[test]

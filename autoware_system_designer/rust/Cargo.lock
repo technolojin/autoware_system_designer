@@ -56,6 +56,7 @@ dependencies = [
  "awsd-model",
  "awsd-schema",
  "indexmap",
+ "minijinja",
  "regex",
 ]
 

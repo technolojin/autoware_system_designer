@@ -16,6 +16,7 @@
 
 mod args;
 mod collect;
+mod generate_node_launcher;
 mod generate_param_files;
 mod generate_robot_description;
 mod parameter_process;
@@ -47,6 +48,11 @@ const COMMANDS: &[Command] = &[
         name: "param-files",
         about: "Write the parameter files a generator script of a package computes",
         run: generate_param_files::run,
+    },
+    Command {
+        name: "node-launcher",
+        about: "Write the standalone launch file of each node design of a package",
+        run: generate_node_launcher::run,
     },
     Command {
         name: "robot-description",

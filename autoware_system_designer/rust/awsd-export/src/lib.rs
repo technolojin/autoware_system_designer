@@ -13,3 +13,7 @@
 // limitations under the License.
 
 //! Autoware System Designer builder: what a build exports and how it is read back.
+
+pub mod artifacts;
+pub mod common;
+pub mod structure;
