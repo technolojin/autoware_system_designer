@@ -14,14 +14,17 @@
 
 //! Command line of the Autoware System Designer builder.
 
+mod argparse;
 mod args;
 mod collect;
 mod generate_node_launcher;
 mod generate_param_files;
 mod generate_robot_description;
+mod linter;
 mod parameter_process;
 mod pyjson;
 mod python;
+mod run_workspace_linter;
 mod system_designer_runner;
 
 use std::process::ExitCode;
@@ -58,6 +61,16 @@ const COMMANDS: &[Command] = &[
         name: "robot-description",
         about: "Expand a xacro file into a robot_state_publisher parameter file",
         run: generate_robot_description::run,
+    },
+    Command {
+        name: "lint",
+        about: "Lint design files, or those below directories, against the design format",
+        run: linter::run_lint::run,
+    },
+    Command {
+        name: "lint-workspace",
+        about: "Lint the design files of a workspace by their resolved paths",
+        run: run_workspace_linter::run,
     },
 ];
 
